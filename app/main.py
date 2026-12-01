@@ -1,13 +1,44 @@
+import base64
+import hashlib
+import hmac
+import secrets
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from uuid import uuid4
 
 app = FastAPI(title="Customer Orders API")
 users, products, orders = {}, {}, {}
 
+PASSWORD_MIN_LENGTH = 8
+PASSWORD_MAX_LENGTH = 128
+SCRYPT_N, SCRYPT_R, SCRYPT_P, SCRYPT_DKLEN, SALT_BYTES = 2**14, 8, 5, 32, 16
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(SALT_BYTES)
+    derived = hashlib.scrypt(password.encode(), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=SCRYPT_DKLEN)
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${base64.b64encode(salt).decode()}${base64.b64encode(derived).decode()}"
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, n, r, p, salt, key = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        expected = base64.b64decode(key)
+        derived = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p), dklen=len(expected))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return hmac.compare_digest(derived, expected)
+
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+
 class RegisterRequest(BaseModel):
-    email: str
-    password: str
+    email: EmailStr
+    password: str = Field(min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH)
+
+    @field_validator("email")
+    @classmethod
+    def normalise_email(cls, value: str) -> str:
+        return value.strip().lower()
 
 class ProductRequest(BaseModel):
     name: str
@@ -27,13 +58,15 @@ def register(payload: RegisterRequest):
     if payload.email in users:
         raise HTTPException(409, "email already registered")
     user_id = str(uuid4())
-    users[payload.email] = {"id": user_id, "password": payload.password}
+    users[payload.email] = {"id": user_id, "password_hash": hash_password(payload.password)}
     return {"id": user_id, "email": payload.email}
 
 @app.post("/login")
 def login(payload: RegisterRequest):
     user = users.get(payload.email)
-    if not user or user["password"] != payload.password:
+    stored = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+    matched = verify_password(payload.password, stored)
+    if not user or not matched:
         raise HTTPException(401, "invalid credentials")
     return {"user_id": user["id"], "token": f"token-{user['id']}"}
 
