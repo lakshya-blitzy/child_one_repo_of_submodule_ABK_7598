@@ -40,7 +40,8 @@ def test_login_accepts_correct_password():
     assert response.json()["token"] == "token-" + registered.json()["id"]
 
 def test_login_rejects_wrong_password():
-    client.post("/users", json={"email": "a@example.com", "password": "correct-horse-battery"})
+    registered = client.post("/users", json={"email": "a@example.com", "password": "correct-horse-battery"})
+    assert registered.status_code == 201
     response = client.post("/login", json={"email": "a@example.com", "password": "wrong-horse-battery"})
     assert response.status_code == 401
     assert response.json() == {"detail": "invalid credentials"}
@@ -63,6 +64,7 @@ def test_login_pays_a_derivation_for_an_unknown_address(monkeypatch):
     response = client.post("/login", json={"email": "nobody@example.com", "password": "correct-horse-battery"})
     assert response.status_code == 401
     assert len(calls) == 1
+    assert calls[0][1].startswith("scrypt$")
 
 def test_register_rejects_short_password():
     response = client.post("/users", json={"email": "short@example.com", "password": "short"})
@@ -88,8 +90,12 @@ def test_login_rejects_malformed_email():
     assert response.status_code == 422
 
 def test_password_hashes_are_salted():
-    client.post("/users", json={"email": "a@example.com", "password": "correct-horse-battery"})
-    client.post("/users", json={"email": "b@example.com", "password": "correct-horse-battery"})
-    first = [value for value in users["a@example.com"].values() if value.startswith("scrypt$")][0]
-    second = [value for value in users["b@example.com"].values() if value.startswith("scrypt$")][0]
-    assert first != second
+    first_response = client.post("/users", json={"email": "a@example.com", "password": "correct-horse-battery"})
+    second_response = client.post("/users", json={"email": "b@example.com", "password": "correct-horse-battery"})
+    assert first_response.status_code == 201
+    assert second_response.status_code == 201
+    first = [value for value in users["a@example.com"].values() if value.startswith("scrypt$")]
+    second = [value for value in users["b@example.com"].values() if value.startswith("scrypt$")]
+    assert len(first) == 1
+    assert len(second) == 1
+    assert first[0] != second[0]

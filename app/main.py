@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+import threading
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from uuid import uuid4
@@ -12,6 +13,7 @@ users, products, orders = {}, {}, {}
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
 SCRYPT_N, SCRYPT_R, SCRYPT_P, SCRYPT_DKLEN, SALT_BYTES = 2**14, 8, 5, 32, 16
+REGISTER_LOCK = threading.Lock()
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(SALT_BYTES)
@@ -58,15 +60,19 @@ def register(payload: RegisterRequest):
     if payload.email in users:
         raise HTTPException(409, "email already registered")
     user_id = str(uuid4())
-    users[payload.email] = {"id": user_id, "password_hash": hash_password(payload.password)}
+    password_hash = hash_password(payload.password)
+    with REGISTER_LOCK:
+        if payload.email in users:
+            raise HTTPException(409, "email already registered")
+        users[payload.email] = {"id": user_id, "password_hash": password_hash}
     return {"id": user_id, "email": payload.email}
 
 @app.post("/login")
 def login(payload: RegisterRequest):
     user = users.get(payload.email)
-    stored = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+    stored = (user.get("password_hash") if user else None) or DUMMY_PASSWORD_HASH
     matched = verify_password(payload.password, stored)
-    if not user or not matched:
+    if not user or not user.get("id") or not matched:
         raise HTTPException(401, "invalid credentials")
     return {"user_id": user["id"], "token": f"token-{user['id']}"}
 
