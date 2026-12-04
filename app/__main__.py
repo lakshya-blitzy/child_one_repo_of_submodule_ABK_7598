@@ -13,6 +13,7 @@ sets it while this process keeps serving plaintext behind that proxy.
 """
 
 import os
+import ssl
 import sys
 
 import uvicorn
@@ -28,15 +29,33 @@ def _non_empty(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+def _tls_path(name: str) -> str:
+    """Read a TLS path setting, refusing a value that is present but blank.
+
+    A blank path is a configuration error rather than an absent one: the operator
+    who set it believed TLS was configured, so treating it as unset would serve
+    that traffic in cleartext instead of failing closed.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return ""
+    path = raw.strip()
+    if not path:
+        print(f"{name} is set but blank; refusing to start", file=sys.stderr)
+        sys.exit(1)
+    return path
+
+
 def _tls_settings() -> dict[str, str] | None:
     """Return the uvicorn TLS options, or ``None`` to serve plain HTTP.
 
     Half a configuration is refused rather than downgraded: falling back to
     cleartext on a mistyped path would serve the traffic the operator believed was
-    encrypted, so the process exits non-zero naming the variable that is missing.
+    encrypted, so the process exits non-zero naming the variable that is missing,
+    blank or unloadable.
     """
-    certfile = _non_empty("TLS_CERT_FILE")
-    keyfile = _non_empty("TLS_KEY_FILE")
+    certfile = _tls_path("TLS_CERT_FILE")
+    keyfile = _tls_path("TLS_KEY_FILE")
     if not certfile and not keyfile:
         return None
     if not certfile:
@@ -45,11 +64,35 @@ def _tls_settings() -> dict[str, str] | None:
     if not keyfile:
         print("TLS_CERT_FILE is set but TLS_KEY_FILE is not; refusing to start", file=sys.stderr)
         sys.exit(1)
+    # A path that does not exist, or cannot be read, would otherwise surface as an
+    # unhandled traceback out of uvicorn's own configuration internals: naming the
+    # variable here is what makes the mistyped path fixable.
+    for name, path in (("TLS_CERT_FILE", certfile), ("TLS_KEY_FILE", keyfile)):
+        if not os.path.isfile(path):
+            problem = "does not name an existing file"
+        elif not os.access(path, os.R_OK):
+            problem = "is not a readable file"
+        else:
+            continue
+        print(f"{name} {problem}: {path!r}; refusing to start", file=sys.stderr)
+        sys.exit(1)
     settings = {"ssl_certfile": certfile, "ssl_keyfile": keyfile}
     # Passed only when it is genuinely set: uvicorn reads ``None`` as an
     # unencrypted key, and handing it an empty password for one fails the load.
     # The value is taken verbatim, since stripping a passphrase would change it.
     password = os.environ.get("TLS_KEY_PASSWORD", "")
+    # The pair is loaded here as well as in uvicorn, so a wrong passphrase or a key
+    # that does not match the certificate exits naming the variables involved
+    # instead of as a traceback out of the same stdlib call inside uvicorn.
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(certfile, keyfile, password or None)
+    except (OSError, ssl.SSLError) as error:
+        print(
+            "TLS_CERT_FILE and TLS_KEY_FILE could not be loaded as a certificate and key"
+            f" (TLS_KEY_PASSWORD is used when the key is encrypted): {error}; refusing to start",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if password:
         settings["ssl_keyfile_password"] = password
     return settings
@@ -81,7 +124,7 @@ def main() -> None:
     # loopback peer (``proxy_headers=True`` trusting ``127.0.0.1``), which hands
     # the limiter in ``app.security`` a caller-supplied value and defeats its
     # socket-peer default. ``TRUST_PROXY_HOPS`` is the single switch that lets the
-    # limiter read the header, and only when the operator declares the hops.
+    # limiter read the header, and only when the operator declares it.
     uvicorn.run("app.main:app", host=_BIND_HOST, port=_port(), proxy_headers=False, **tls)
 
 

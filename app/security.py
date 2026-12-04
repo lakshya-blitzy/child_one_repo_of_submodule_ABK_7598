@@ -10,9 +10,11 @@ HTTPS in ``app.__main__``; nothing here duplicates either.
 purely so the limiter keys on the real client, and treating that as a TLS
 assertion would make the service claim a transport it does not serve.
 
-CORS options are read when :func:`install_security` runs, because Starlette needs
-them at construction time; the header set and the rate limits are read per
-request so an operator (or a test) can change them without a restart.
+Every setting this module reads — the CORS options Starlette needs at construction
+time included — is resolved once, when :func:`install_security` mounts the controls,
+and handed to the middleware that uses it. Nothing on the request path reads the
+environment or parses a number, so a changed setting takes effect on the next start
+rather than on the next request.
 """
 
 from __future__ import annotations
@@ -20,15 +22,16 @@ from __future__ import annotations
 import os
 import time
 from collections import OrderedDict
+from typing import Any
 
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 __all__ = [
     "RateLimitMiddleware",
     "SecurityHeadersMiddleware",
+    "cors_options",
     "install_security",
     "reset_rate_limits",
 ]
@@ -37,12 +40,14 @@ __all__ = [
 # --- environment readers ---------------------------------------------------
 
 def _int_env(name: str, default: int, minimum: int = 0) -> int:
-    """Read an integer setting, falling back to ``default`` when absent or malformed.
+    """Read an integer setting, falling back to ``default`` when absent or unusable.
 
-    The fallback is what keeps a mistyped value from taking the service down or
-    turning a control into a deny-all: an unparsable or blank value behaves
-    exactly as if the variable were unset, and a value below ``minimum`` is
-    clamped to that floor rather than inverted.
+    An unparsable or blank value and a value below ``minimum`` both behave exactly as
+    if the variable were unset. Falling back to ``default`` rather than to the floor
+    is what stops a setting from becoming a different control: a floor one character
+    away from a typo would leave a one-bucket store or a near deny-all limiter in
+    place of the documented bound, silently and in the opposite direction to the one
+    the operator intended.
     """
     raw = os.environ.get(name)
     if raw is None:
@@ -52,7 +57,7 @@ def _int_env(name: str, default: int, minimum: int = 0) -> int:
     except (TypeError, ValueError):
         return default
     if value < minimum:
-        return minimum
+        return default
     return value
 
 
@@ -61,20 +66,58 @@ def _allowed_origins() -> list[str]:
 
     Unset or blank means no cross-origin origin is permitted, which is the
     fail-closed default: a wildcard or a reflected origin would let any page read
-    the API's responses.
+    the API's responses. A ``*`` entry is dropped instead of passed through, because
+    Starlette reads ``"*"`` in ``allow_origins`` as allow-every-origin: an entry that
+    is meant to match no origin would otherwise become a wildcard policy on every
+    response.
     """
     raw = os.environ.get("CORS_ALLOWED_ORIGINS", "")
-    return [entry.strip() for entry in raw.split(",") if entry.strip()]
+    return [
+        entry
+        for entry in (raw_entry.strip() for raw_entry in raw.split(","))
+        if entry and entry != "*"
+    ]
+
+
+def cors_options() -> dict[str, Any]:
+    """Return the CORS options this service mounts, resolved from the environment.
+
+    The allowlist is matched exactly, so an origin outside it receives no
+    ``Access-Control-Allow-Origin`` and an unset variable permits no cross-origin
+    origin at all. ``allow_headers`` is spelled ``"Content-Type"`` because Starlette
+    lowercases the value and unions it with its own case-sensitively safelisted set,
+    so the lowercase spelling made an allowed preflight advertise ``Content-Type``
+    twice under two spellings.
+
+    A builder rather than a module constant because the values are read from the
+    environment when the app is built, which is the moment Starlette needs the
+    options.
+    """
+    return {
+        "allow_origins": _allowed_origins(),
+        "allow_methods": ["GET", "POST"],
+        "allow_headers": ["Content-Type"],
+        "allow_credentials": False,
+        "max_age": 600,
+    }
+
+
+# The only spellings that declare TLS. Every other value — blank, ``"0"``,
+# ``"false"``, ``"no"``, ``"off"``, or a stray one such as ``"2"`` — reads as not over
+# TLS, so a listener answering plaintext can never assert a transport it does not
+# serve.
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 def _tls_enabled() -> bool:
     """Whether this service is reachable over TLS, per the operator's declaration.
 
-    Read per request rather than once at import so the switch takes effect
-    without a restart. ``"0"``/``"false"`` (any case) and blank mean "not over
-    TLS"; every other value means it is.
+    Only an explicit truthy spelling enables it. Reading any unrecognised value as
+    "on" would make a cleartext listener assert ``Strict-Transport-Security``, which
+    is the harm the gate exists to prevent: a browser that stores the policy refuses
+    the working URL for its whole duration.
     """
-    return os.environ.get("TLS_ENABLED", "").strip().lower() not in ("", "0", "false")
+    return os.environ.get("TLS_ENABLED", "").strip().lower() in _TRUTHY
 
 
 # --- security headers ------------------------------------------------------
@@ -98,23 +141,76 @@ _STATIC_SECURITY_HEADERS = (
 )
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+class SecurityHeadersMiddleware:
     """Apply the response security-header set to every response, refusals included.
 
-    Added last in :func:`install_security`, so it is the outermost user middleware
-    and the headers reach a 200, a 201, a 400, a 404, a 422, a 429 and Starlette's
-    own plain-text CORS refusals alike.
+    Added last in :func:`install_security`, so it is the outermost user middleware:
+    the headers reach a 200, a 201, a 400, a 404, a 422, a 429 and Starlette's own
+    plain-text CORS refusals alike.
+
+    A pure ASGI wrapper, for two reasons. The set is appended to the
+    ``http.response.start`` message as it passes, so the response path gains no
+    request object, no memory stream, no task group and no spawned task. And a 500
+    produced by an unhandled exception is written here rather than left to the
+    framework: Starlette builds ``ServerErrorMiddleware`` outside every user
+    middleware, so a response that middleware wrote for an exception would leave
+    without the set — the one response class most likely to be framed or cached.
+    What this sends is exactly the framework's own default, status and body
+    included, and the exception is re-raised unchanged so the server still logs the
+    traceback.
     """
 
-    async def dispatch(self, request: Request, call_next):  # type: ignore[override]
-        response: Response = await call_next(request)
-        for name, value in _STATIC_SECURITY_HEADERS:
-            response.headers[name] = value
-        if request.url.path not in _CSP_EXEMPT_PATHS:
-            response.headers["Content-Security-Policy"] = _CONTENT_SECURITY_POLICY
-        if _tls_enabled():
-            response.headers["Strict-Transport-Security"] = _HSTS_VALUE
-        return response
+    def __init__(self, app: ASGIApp, *, tls_enabled: bool) -> None:
+        self.app = app
+        static = tuple(
+            (name.lower().encode("latin-1"), value.encode("latin-1"))
+            for name, value in _STATIC_SECURITY_HEADERS
+        )
+        transport = (
+            ((b"strict-transport-security", _HSTS_VALUE.encode("latin-1")),)
+            if tls_enabled
+            else ()
+        )
+        # Two complete sets, built once: the header block of a response is the only
+        # thing the request path touches, so nothing is assembled or encoded there.
+        self._headers_with_csp = (
+            static
+            + transport
+            + ((b"content-security-policy", _CONTENT_SECURITY_POLICY.encode("latin-1")),)
+        )
+        self._headers_without_csp = static + transport
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = (
+            self._headers_without_csp
+            if scope["path"] in _CSP_EXEMPT_PATHS
+            else self._headers_with_csp
+        )
+        started = False
+
+        async def send_with_headers(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                message = {**message, "headers": [*message["headers"], *headers]}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except Exception:
+            # Body already on the wire: the status line is gone, so re-raising is all
+            # that is left. Before it, answer with the framework's own 500 and the
+            # set. The re-raise keeps a cancellation untouched and still lets the
+            # server log the traceback either way.
+            if not started:
+                await PlainTextResponse("Internal Server Error", status_code=500)(
+                    scope, receive, send_with_headers
+                )
+            raise
 
 
 # --- rate limiting ---------------------------------------------------------
@@ -132,7 +228,20 @@ _buckets: "OrderedDict[tuple[str, str], tuple[int, int, int]]" = OrderedDict()
 _requests_since_sweep = 0
 
 
-def _client_key(request: Request) -> str:
+def _header(scope: Scope, name: bytes) -> str:
+    """Return the value of the one request header called ``name``, or "" when absent.
+
+    ``name`` is lowercase bytes, the form a raw ASGI scope carries header names in:
+    comparing against it directly avoids building a header mapping for a lookup the
+    limiter may not even need.
+    """
+    for key, value in scope["headers"]:
+        if key.lower() == name:
+            return value.decode("latin-1")
+    return ""
+
+
+def _client_key(scope: Scope, trust_proxy_hops: int) -> str:
     """Resolve the address the counter is keyed on.
 
     The socket peer is the default. A forwarding header is caller-supplied and
@@ -140,15 +249,22 @@ def _client_key(request: Request) -> str:
     proxy hops sit in front: keying on it unconditionally would let one client
     mint unlimited counters. With ``TRUST_PROXY_HOPS`` set, the entry that many
     hops from the right is the address the outermost trusted proxy observed.
+
+    When the header carries fewer entries than the declared hops it is not trusted
+    at all and the socket peer is used: an under-supplied header is as
+    caller-controlled as an over-supplied one, so a caller that leaves hops out of
+    it cannot pick the key either.
     """
-    peer = request.client.host if request.client is not None else ""
-    hops = _int_env("TRUST_PROXY_HOPS", 0, minimum=0)
-    if hops > 0:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            parts = [part.strip() for part in forwarded.split(",") if part.strip()]
-            if len(parts) >= hops:
-                return parts[max(0, len(parts) - hops)]
+    client = scope.get("client")
+    peer = client[0] if client else ""
+    if trust_proxy_hops > 0:
+        parts = [
+            part.strip()
+            for part in _header(scope, b"x-forwarded-for").split(",")
+            if part.strip()
+        ]
+        if len(parts) >= trust_proxy_hops:
+            return parts[len(parts) - trust_proxy_hops]
     return peer or _UNKNOWN_CLIENT
 
 
@@ -167,20 +283,29 @@ def _count_request() -> None:
         _sweep(time.monotonic())
 
 
-def _hit(client_key: str, scope: str, limit: int, window_seconds: int, now: float) -> int | None:
+def _hit(
+    client_key: str,
+    scope: str,
+    limit: int,
+    window_seconds: int,
+    now: float,
+    max_tracked: int,
+) -> int | None:
     """Count one request against a bucket, returning the retry delay when over the limit."""
     key = (client_key, scope)
     window_index = int(now // window_seconds)
     entry = _buckets.get(key)
+    # A bucket recorded under a different window length is treated as absent: two app
+    # instances built in one process share this store and may not share a window.
     if entry is None or entry[0] != window_seconds or entry[1] != window_index:
-        max_tracked = _int_env("RATE_LIMIT_MAX_TRACKED", 10000, minimum=1)
         if entry is None:
             # An unbounded per-address map would let a flood of source addresses
-            # exhaust memory through the limiter's own bookkeeping. At the cap the
-            # least recently used buckets go, so a new client is never refused
-            # entry; the only cost is that an evicted client's window restarts,
-            # which happens solely under address-space pressure no single client
-            # can create.
+            # exhaust memory through the limiter's own bookkeeping. At the cap —
+            # RATE_LIMIT_MAX_TRACKED, whose floor is 2 because the global and the
+            # POST /login counters share this one map — the least recently used
+            # buckets go, so a new client is never refused entry; the only cost is
+            # that an evicted client's window restarts, which happens solely under
+            # address-space pressure no single client can create.
             while len(_buckets) >= max_tracked:
                 _buckets.popitem(last=False)
         count = 1
@@ -193,46 +318,80 @@ def _hit(client_key: str, scope: str, limit: int, window_seconds: int, now: floa
     return None
 
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
+class RateLimitMiddleware:
     """Bound request volume per client address, with a tighter bound on ``POST /login``.
 
     ``POST /login`` is the only route that verifies a password, so it carries its
     own, tighter counter; both bounds are checked for a login request, the global
-    one first. Values are read per request so they can be tuned without a restart.
+    one first.
+
+    A pure ASGI wrapper: it reads the method, the path and the peer from the scope,
+    decides before the app is called, and either sends its own 429 or hands the
+    scope straight on. A ``BaseHTTPMiddleware`` subclass would put a cached request,
+    a memory-object stream, a task group and a spawned task in front of every
+    response — and a nested task group per body read — to keep one counter.
 
     Cross-origin preflights never reach this middleware, because ``CORSMiddleware``
     is added outside it and answers them itself.
     """
 
-    async def dispatch(self, request: Request, call_next):  # type: ignore[override]
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        window_seconds: int,
+        limit: int,
+        auth_limit: int,
+        max_tracked: int,
+        trust_proxy_hops: int,
+    ) -> None:
+        self.app = app
+        self._window_seconds = window_seconds
+        self._limit = limit
+        self._auth_limit = auth_limit
+        self._max_tracked = max_tracked
+        self._trust_proxy_hops = trust_proxy_hops
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
         now = time.monotonic()
-        window_seconds = _int_env("RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1)
-        client_key = _client_key(request)
+        client_key = _client_key(scope, self._trust_proxy_hops)
         retry_after = _hit(
             client_key,
             _GLOBAL_SCOPE,
-            _int_env("RATE_LIMIT_MAX", 1000, minimum=1),
-            window_seconds,
+            self._limit,
+            self._window_seconds,
             now,
+            self._max_tracked,
         )
-        if retry_after is None and request.method == "POST" and request.url.path == _LOGIN_PATH:
+        if (
+            retry_after is None
+            and scope["method"] == "POST"
+            and scope["path"] == _LOGIN_PATH
+        ):
             retry_after = _hit(
                 client_key,
                 _AUTH_SCOPE,
-                _int_env("AUTH_RATE_LIMIT_MAX", 10, minimum=1),
-                window_seconds,
+                self._auth_limit,
+                self._window_seconds,
                 now,
+                self._max_tracked,
             )
         _count_request()
         if retry_after is not None:
             # The header middleware is outermost, so this refusal still leaves
             # carrying the full security-header set; nothing is added here.
-            return JSONResponse(
+            response = JSONResponse(
                 {"detail": "too many requests"},
                 status_code=429,
                 headers={"Retry-After": str(retry_after)},
             )
-        return await call_next(request)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 # --- installation ----------------------------------------------------------
@@ -246,17 +405,25 @@ def install_security(app) -> None:
     limiter, then the router. The header middleware being outermost is what puts
     the set on a limiter's 429 as well as on a successful response, and CORS
     sitting outside the limiter is what keeps preflights off the client's budget.
+
+    Every setting is resolved here, once, and handed to the middleware that uses
+    it, so a change takes effect on the next start.
     """
-    app.add_middleware(RateLimitMiddleware)
+    # A count may be 0: an operator's deliberate refuse-everything, which the Node
+    # service honours too. Anything below the floor falls back to the documented
+    # default rather than to the floor, and the tracked cap's floor is 2 because the
+    # global and the POST /login counters share one map — below that they would
+    # evict each other on every request, so neither bound could ever trip.
     app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_allowed_origins(),
-        allow_methods=["GET", "POST"],
-        allow_headers=["content-type"],
-        allow_credentials=False,
-        max_age=600,
+        RateLimitMiddleware,
+        window_seconds=_int_env("RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1),
+        limit=_int_env("RATE_LIMIT_MAX", 1000, minimum=0),
+        auth_limit=_int_env("AUTH_RATE_LIMIT_MAX", 10, minimum=0),
+        max_tracked=_int_env("RATE_LIMIT_MAX_TRACKED", 10000, minimum=2),
+        trust_proxy_hops=_int_env("TRUST_PROXY_HOPS", 0, minimum=0),
     )
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(CORSMiddleware, **cors_options())
+    app.add_middleware(SecurityHeadersMiddleware, tls_enabled=_tls_enabled())
 
 
 def reset_rate_limits() -> None:

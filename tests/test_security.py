@@ -5,13 +5,29 @@ limiter arrive through the single ``install_security(app)`` call made there, and
 constructs, registers or re-mounts a middleware.
 """
 
+import importlib
 import os
 import sys
 from contextlib import contextmanager
 from uuid import uuid4
 
-# Configuration is read when app.security builds the middleware, which app.main does at import
-# time, so the environment is set before that import.
+# Configuration is resolved when app.security mounts the controls, which app.main does at import
+# time, so the environment is set before that import. What each name held beforehand is captured
+# first: these are process-wide, and the child processes tests/test_tls.py spawns inherit them, so
+# this module's configuration must not decide a sibling module's cases. teardown_module puts every
+# one of them back.
+_MODULE_ENVIRONMENT = {
+    name: os.environ.get(name)
+    for name in (
+        "CORS_ALLOWED_ORIGINS",
+        "RATE_LIMIT_WINDOW_SECONDS",
+        "RATE_LIMIT_MAX",
+        "AUTH_RATE_LIMIT_MAX",
+        "TRUST_PROXY_HOPS",
+        "TLS_ENABLED",
+    )
+}
+
 os.environ["CORS_ALLOWED_ORIGINS"] = "http://allowed.example"
 os.environ["RATE_LIMIT_WINDOW_SECONDS"] = "60"
 os.environ["RATE_LIMIT_MAX"] = "1000"
@@ -25,9 +41,12 @@ os.environ.pop("TLS_ENABLED", None)
 # makes the import run app.main once more under the environment assigned above.
 sys.modules.pop("app.main", None)
 
+import pytest  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app, products, orders, users  # noqa: E402
-from app.security import reset_rate_limits  # noqa: E402
+import app.security as security  # noqa: E402
+from app.security import cors_options, install_security, reset_rate_limits  # noqa: E402
 
 client = TestClient(app)
 
@@ -40,14 +59,17 @@ SECURITY_HEADERS = (
     ("x-permitted-cross-domain-policies", "none"),
 )
 CSP = "default-src 'none'; frame-ancestors 'none'"
-CORS_EXEMPT_PATHS = ("/docs", "/redoc", "/openapi.json")
+# The three documentation routes FastAPI serves itself, the only responses exempt from the
+# Content-Security-Policy: Swagger UI and ReDoc load inline styles and a CDN script, which
+# `default-src 'none'` would break. Every other path carries the policy.
+CSP_EXEMPT_PATHS = ("/docs", "/redoc", "/openapi.json")
 ALLOWED_ORIGIN = "http://allowed.example"
 DENIED_ORIGIN = "http://denied.example"
 HSTS = "max-age=31536000; includeSubDomains"
 
 # Every request the boundary must refuse: the passwords sit outside the 8..128 bound, the names
-# and identifiers outside their length bounds, the price and stock below their floor, and the
-# infinite price is sent as a raw body because a JSON-serialising client will not encode it.
+# and identifiers outside their length bounds, the price and stock outside their floor and ceiling,
+# and the infinite price is sent as a raw body because a JSON-serialising client will not encode it.
 INVALID_PAYLOADS = (
     ("/users", {"json": {"email": "not-an-email", "password": "correct-horse"}}),
     ("/users", {"json": {"email": "short@example.com", "password": "1234567"}}),
@@ -63,8 +85,19 @@ INVALID_PAYLOADS = (
         },
     ),
     ("/products", {"json": {"name": "x", "price": 1, "stock": -1}}),
+    ("/products", {"json": {"name": "x", "price": 1_000_000_001, "stock": 1}}),
+    ("/products", {"json": {"name": "x", "price": 1, "stock": 1_000_000_001}}),
     ("/orders", {"json": {"product_id": "a" * 65, "quantity": 1}}),
     ("/orders", {"json": {"product_id": "missing", "quantity": 1_000_001}}),
+)
+
+# One refusal per body-accepting route, so the shared 422 envelope is pinned on each of them and
+# not only on the routes that happen to have a validation case below.
+ROUTE_REFUSALS = (
+    ("/users", {"json": {"email": "not-an-email", "password": "correct-horse"}}),
+    ("/login", {"json": {"email": "not-an-email", "password": "correct-horse"}}),
+    ("/products", {"json": {"name": "", "price": 1, "stock": 1}}),
+    ("/orders", {"json": {"product_id": "a" * 65, "quantity": 1}}),
 )
 
 LOGIN_BODY = {"email": "nobody@example.com", "password": "correct-horse"}
@@ -75,6 +108,21 @@ def setup_function():
     products.clear()
     orders.clear()
     reset_rate_limits()
+
+
+def teardown_module():
+    """Put the process-wide environment back the way this module found it.
+
+    The assignments at the top of the file exist only so app.main is imported under them. The test
+    process is shared with the other modules and every child they spawn, so leaving them in place
+    would let this module's allowlist and auth limit decide a sibling module's cases — in
+    particular the transport cases tests/test_tls.py runs.
+    """
+    for name, value in _MODULE_ENVIRONMENT.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def _assert_security_headers(response, expect_csp=True):
@@ -88,22 +136,37 @@ def _assert_security_headers(response, expect_csp=True):
 
 @contextmanager
 def _environment(**changes):
-    """Apply environment changes for one case, then restore what was there before.
+    """Rebuild the app under changed environment values, then restore what was there.
 
-    ``None`` means the variable must be absent. The limiter is reset on both sides because every
-    configuration these cases change is read per request, and the counters are process state the
-    next case must not inherit.
+    ``None`` means the variable must be absent. The controls resolve their configuration
+    once, when ``install_security`` mounts them, so a changed value is observable only on
+    an app built after the change: this drops ``app.main`` from ``sys.modules``, imports it
+    again while the values are in place, and rebinds this module's client and stores to
+    the rebuilt app. The counters are process state the next case must not inherit, so the
+    limiter is reset on both sides, and the old module, client, stores and environment are
+    put back afterwards.
     """
+    global client, users, products, orders
     previous = {name: os.environ.get(name) for name in changes}
+    previous_module = sys.modules["app.main"]
+    previous_client = client
+    previous_stores = (users, products, orders)
     for name, value in changes.items():
         if value is None:
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
     reset_rate_limits()
+    sys.modules.pop("app.main", None)
     try:
+        rebuilt = importlib.import_module("app.main")
+        client = TestClient(rebuilt.app)
+        users, products, orders = rebuilt.users, rebuilt.products, rebuilt.orders
         yield
     finally:
+        client = previous_client
+        users, products, orders = previous_stores
+        sys.modules["app.main"] = previous_module
         for name, value in previous.items():
             if value is None:
                 os.environ.pop(name, None)
@@ -129,11 +192,17 @@ def test_validation_refusal_carries_the_security_header_set():
 
 
 def test_documentation_routes_are_exempt_from_the_content_security_policy():
-    for path in CORS_EXEMPT_PATHS:
+    for path in CSP_EXEMPT_PATHS:
         response = client.get(path)
         assert response.status_code == 200, path
         _assert_security_headers(response, expect_csp=False)
-    assert client.get("/health").headers.get("content-security-policy") == CSP
+    # The exemption is confined to those three paths: a representative set of the others, a 404
+    # included, still carries the exact policy, so exempting a fourth path, or every path at once,
+    # cannot pass this case.
+    for path, status in (("/health", 200), ("/products", 200), (f"/orders/{uuid4()}", 404)):
+        response = client.get(path)
+        assert response.status_code == status, path
+        assert response.headers.get("content-security-policy") == CSP, path
 
 
 def test_hsts_is_absent_when_tls_is_not_declared():
@@ -154,14 +223,72 @@ def test_trust_proxy_hops_never_enables_hsts():
         assert "strict-transport-security" not in response.headers
 
 
+@pytest.mark.parametrize("declaration", ["", "0", "false", "no", "off", "2"])
+def test_hsts_stays_off_for_every_other_spelling(declaration):
+    # Only an explicit truthy value declares TLS; reading anything else as "on" would
+    # assert HSTS from a listener that answers plaintext, which is the harm the gate
+    # exists to prevent.
+    with _environment(TLS_ENABLED=declaration):
+        assert "strict-transport-security" not in client.get("/health").headers
+
+
+@pytest.mark.parametrize("declaration", ["1", "true"])
+def test_hsts_is_asserted_for_an_explicit_truthy_spelling(declaration):
+    with _environment(TLS_ENABLED=declaration):
+        assert client.get("/health").headers.get("strict-transport-security") == HSTS
+
+
+def test_an_unhandled_exception_still_carries_the_security_header_set():
+    # Starlette builds ServerErrorMiddleware outside every user middleware, so a response the
+    # framework wrote for an unhandled exception would leave without the set; the header
+    # middleware answers that class itself, with the framework's own status and body.
+    probe = FastAPI()
+    install_security(probe)
+
+    @probe.get("/boom")
+    def boom():
+        raise RuntimeError("boom")
+
+    broken = TestClient(probe, raise_server_exceptions=False).get("/boom")
+    assert broken.status_code == 500
+    assert broken.text == "Internal Server Error"
+    _assert_security_headers(broken)
+
+
 # --- CORS ------------------------------------------------------------------
+
+
+def test_cors_options_are_exported_with_the_configured_policy():
+    # The options are a module-level name so the policy the service mounts can be imported
+    # and asserted, not only observed on a response.
+    assert cors_options() == {
+        "allow_origins": [ALLOWED_ORIGIN],
+        "allow_methods": ["GET", "POST"],
+        "allow_headers": ["Content-Type"],
+        "allow_credentials": False,
+        "max_age": 600,
+    }
+
+
+def _cors_tokens(response, name):
+    """A response header's value as a set of case-normalised tokens.
+
+    Comparing tokens rather than substrings is what makes the assertions below exact: a substring
+    test would read ``POST`` out of a value such as ``POSTX``, or ``origin`` out of
+    ``X-Origin-Scheme``.
+    """
+    tokens = (token.strip() for token in response.headers.get(name, "").split(","))
+    return {token.lower() for token in tokens if token}
 
 
 def test_allowed_origin_is_echoed_with_vary():
     response = client.get("/health", headers={"origin": ALLOWED_ORIGIN})
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == ALLOWED_ORIGIN
-    assert "origin" in response.headers.get("vary", "").lower()
+    assert "origin" in _cors_tokens(response, "vary")
+    # Credentials are off because the service issues no cookie or session: a browser must never be
+    # invited to attach one to a response it is allowed to read.
+    assert "access-control-allow-credentials" not in response.headers
 
 
 def test_denied_origins_receive_no_allow_origin_header():
@@ -169,6 +296,26 @@ def test_denied_origins_receive_no_allow_origin_header():
         response = client.get("/health", headers={"origin": origin})
         assert response.status_code == 200
         assert "access-control-allow-origin" not in response.headers, origin
+
+
+def test_a_wildcard_entry_is_dropped_instead_of_promoted():
+    # Starlette reads "*" in allow_origins as allow-every-origin, so an entry that must match
+    # nothing can never reach it: only the allow-listed origin stays, and any other origin is
+    # refused exactly as it would be with no wildcard present at all.
+    with _environment(CORS_ALLOWED_ORIGINS="*"):
+        simple = client.get("/health", headers={"origin": DENIED_ORIGIN})
+        assert simple.status_code == 200
+        assert "access-control-allow-origin" not in simple.headers
+        preflight = client.options(
+            "/health",
+            headers={"origin": DENIED_ORIGIN, "access-control-request-method": "GET"},
+        )
+        assert preflight.status_code == 400
+        assert preflight.text == "Disallowed CORS origin"
+        assert "access-control-allow-origin" not in preflight.headers
+    with _environment(CORS_ALLOWED_ORIGINS=f"{ALLOWED_ORIGIN},*"):
+        allowed = client.get("/health", headers={"origin": ALLOWED_ORIGIN})
+        assert allowed.headers.get("access-control-allow-origin") == ALLOWED_ORIGIN
 
 
 def test_preflight_from_allowed_origin_is_accepted():
@@ -182,9 +329,13 @@ def test_preflight_from_allowed_origin_is_accepted():
     )
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == ALLOWED_ORIGIN
-    assert "POST" in response.headers.get("access-control-allow-methods", "")
-    assert "content-type" in response.headers.get("access-control-allow-headers", "").lower()
+    assert _cors_tokens(response, "access-control-allow-methods") == {"get", "post"}
+    # Starlette sends its safelisted headers beside the configured one, so the exact token is
+    # asserted as a member of the set rather than as the whole value.
+    assert "content-type" in _cors_tokens(response, "access-control-allow-headers")
     assert response.headers.get("access-control-max-age") == "600"
+    # Credentials are off because the service issues no cookie or session.
+    assert "access-control-allow-credentials" not in response.headers
 
 
 def test_preflight_from_denied_origin_is_refused():
@@ -199,9 +350,28 @@ def test_preflight_from_denied_origin_is_refused():
     assert response.status_code == 400
     assert response.text == "Disallowed CORS origin"
     assert "access-control-allow-origin" not in response.headers
-    assert "POST" in response.headers.get("access-control-allow-methods", "")
-    assert "content-type" in response.headers.get("access-control-allow-headers", "").lower()
+    assert _cors_tokens(response, "access-control-allow-methods") == {"get", "post"}
+    assert "content-type" in _cors_tokens(response, "access-control-allow-headers")
     assert response.headers.get("access-control-max-age") == "600"
+
+
+def test_allowed_preflight_names_each_request_header_once():
+    # The value the service configures is content-type; Starlette lowercases it and unions it
+    # with its own case-sensitively safelisted set, so the configured casing decides whether
+    # Content-Type appears once or twice.
+    response = client.options(
+        "/health",
+        headers={
+            "origin": ALLOWED_ORIGIN,
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "content-type",
+        },
+    )
+    assert response.status_code == 200
+    assert (
+        response.headers.get("access-control-allow-headers")
+        == "Accept, Accept-Language, Content-Language, Content-Type"
+    )
 
 
 # --- rate limiting ---------------------------------------------------------
@@ -222,15 +392,236 @@ def test_login_rate_limit_answers_429_with_the_shared_envelope():
 
 
 def test_login_rate_limit_applies_without_configuration():
-    # The limit is read per request, so with AUTH_RATE_LIMIT_MAX absent the documented default of
-    # ten applies and the eleventh login in the window is the first refusal.
-    with _environment(AUTH_RATE_LIMIT_MAX=None):
+    # Configuration is resolved when the app is built, so with AUTH_RATE_LIMIT_MAX absent the
+    # documented default of ten applies and the eleventh login in the window is the first refusal.
+    # The counter belongs to a fixed window, so a wall-clock 60-second boundary crossed mid-case
+    # would reset it and the eleventh request would not be refused; the hour-long window rules
+    # that out.
+    with _environment(AUTH_RATE_LIMIT_MAX=None, RATE_LIMIT_WINDOW_SECONDS="3600"):
         responses = [client.post("/login", json=LOGIN_BODY) for _ in range(11)]
     for response in responses[:10]:
         assert response.status_code == 401
     assert responses[10].status_code == 429
     assert responses[10].json() == {"detail": "too many requests"}
     assert int(responses[10].headers["retry-after"]) > 0
+
+
+def test_a_tiny_tracked_cap_does_not_disable_the_login_bound():
+    # The global and the login counters share one map, so a cap below two would let them
+    # evict each other on every request and neither bound could ever trip. The floor falls
+    # back to the documented cap instead, leaving the brute-force bound intact.
+    with _environment(
+        RATE_LIMIT_MAX_TRACKED="0", AUTH_RATE_LIMIT_MAX="3", RATE_LIMIT_WINDOW_SECONDS="3600"
+    ):
+        responses = [client.post("/login", json=LOGIN_BODY) for _ in range(4)]
+    for response in responses[:3]:
+        assert response.status_code == 401
+    limited = responses[3]
+    assert limited.status_code == 429
+    assert limited.json() == {"detail": "too many requests"}
+    assert int(limited.headers["retry-after"]) > 0
+
+
+def test_a_below_floor_rate_limit_falls_back_to_the_documented_default():
+    # Clamping to the floor would turn a one-character typo into a near deny-all limiter; the
+    # documented default of a thousand requests per window applies instead.
+    with _environment(RATE_LIMIT_MAX="-5", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        assert [client.get("/health").status_code for _ in range(5)] == [200] * 5
+
+
+def test_a_short_forwarded_header_is_keyed_on_the_socket_peer():
+    # Fewer entries than the declared hops means the header is not trusted at all: the three
+    # requests share the peer's bucket, so the third exceeds a global limit of two.
+    with _environment(TRUST_PROXY_HOPS="2", RATE_LIMIT_MAX="2", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        short = [
+            client.get("/health", headers={"x-forwarded-for": f"10.0.0.{last_octet}"}).status_code
+            for last_octet in (1, 2, 3)
+        ]
+    assert short == [200, 200, 429]
+    # One declared hop against a one-entry header is enough to trust it, so each distinct
+    # address is a separate client with its own budget.
+    with _environment(TRUST_PROXY_HOPS="1", RATE_LIMIT_MAX="2", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        supplied = [
+            client.get("/health", headers={"x-forwarded-for": f"10.0.0.{last_octet}"}).status_code
+            for last_octet in (1, 2, 3)
+        ]
+    assert supplied == [200, 200, 200]
+
+
+def test_global_rate_limit_answers_429_with_the_shared_envelope():
+    # RATE_LIMIT_MAX bounds every route, so the limit-plus-one request is driven against a route
+    # that checks no credential. The hour-long window keeps a wall-clock boundary from resetting
+    # the count mid-case.
+    with _environment(RATE_LIMIT_MAX="3", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        responses = [client.get("/health") for _ in range(4)]
+        for response in responses[:3]:
+            assert response.status_code == 200
+            assert response.json() == {"status": "ok"}
+        limited = responses[3]
+        assert limited.status_code == 429
+        assert limited.json() == {"detail": "too many requests"}
+        assert int(limited.headers["retry-after"]) > 0
+        _assert_security_headers(limited)
+
+
+def test_rate_limit_budget_is_per_client_address():
+    # The budget belongs to the client address, which with one declared proxy hop is the
+    # X-Forwarded-For entry that proxy observed: one source spending its budget cannot refuse
+    # another, and each address is bounded on its own.
+    with _environment(
+        RATE_LIMIT_MAX="1", RATE_LIMIT_WINDOW_SECONDS="3600", TRUST_PROXY_HOPS="1"
+    ):
+        first = client.get("/health", headers={"x-forwarded-for": "203.0.113.10"})
+        repeat = client.get("/health", headers={"x-forwarded-for": "203.0.113.10"})
+        other = client.get("/health", headers={"x-forwarded-for": "203.0.113.11"})
+        assert first.status_code == 200
+        assert repeat.status_code == 429
+        assert repeat.json() == {"detail": "too many requests"}
+        assert other.status_code == 200
+
+
+def test_preflight_does_not_consume_the_client_budget():
+    # CORSMiddleware is mounted outside the limiter, so it answers a preflight itself and the
+    # limiter never runs for one. The budget here is a single request: two preflights followed by
+    # a served GET can only happen if they were charged nothing, and the GET after it being
+    # refused is what shows the budget really was one rather than the case being vacuous.
+    preflight = {
+        "origin": ALLOWED_ORIGIN,
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type",
+    }
+    with _environment(RATE_LIMIT_MAX="1", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        for _ in range(2):
+            response = client.options("/health", headers=preflight)
+            assert response.status_code == 200
+            assert response.headers.get("access-control-allow-origin") == ALLOWED_ORIGIN
+        served = client.get("/health")
+        refused = client.get("/health")
+        assert served.status_code == 200
+        assert refused.status_code == 429
+
+
+# --- the address the counter is keyed on ------------------------------------
+
+
+def _scope(headers=(), peer="10.0.0.1"):
+    """Build the ASGI scope the resolver reads, with its peer and headers under the case's control."""
+    return {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/health",
+        "raw_path": b"/health",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(name.encode(), value.encode()) for name, value in headers],
+        "client": (peer, 1234),
+        "server": ("testserver", 80),
+    }
+
+
+@pytest.mark.parametrize(
+    "hops, forwarded, expected",
+    (
+        # The header is caller-supplied, so with no proxy declared the socket peer keys the counter
+        # even when the header is present: trusting it unconditionally would let one client mint
+        # unlimited counters, which is the bypass this resolution exists to prevent.
+        (0, "1.1.1.1", "10.0.0.1"),
+        # One declared hop names the rightmost entry, two the entry before it; the three-entry
+        # header is what separates the second hop from the leftmost entry.
+        (1, "1.1.1.1, 2.2.2.2", "2.2.2.2"),
+        (2, "1.1.1.1, 2.2.2.2", "1.1.1.1"),
+        (2, "1.1.1.1, 2.2.2.2, 3.3.3.3", "2.2.2.2"),
+        # Hops declared but no header sent: there is nothing to read, so the peer stands.
+        (1, None, "10.0.0.1"),
+        # Fewer entries than the declared hops is an under-supplied header, which is as
+        # caller-controlled as an over-supplied one, so the peer stands here too.
+        (3, "1.1.1.1, 2.2.2.2", "10.0.0.1"),
+    ),
+)
+def test_client_key_resolves_the_address_the_proxy_declaration_names(hops, forwarded, expected):
+    headers = () if forwarded is None else (("x-forwarded-for", forwarded),)
+    assert security._client_key(_scope(headers), hops) == expected
+
+
+# --- limiter configuration and store guards ---------------------------------
+
+
+@pytest.mark.parametrize("raw", (None, "", "abc", "  "))
+def test_int_env_falls_back_to_the_documented_default(raw):
+    # A blank or unparsable value behaves exactly as if the variable were unset, so a mistyped
+    # setting cannot take the window or a bound out of the service.
+    with _environment(RATE_LIMIT_WINDOW_SECONDS=raw):
+        assert security._int_env("RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1) == 60
+
+
+def test_int_env_treats_a_value_below_its_floor_as_unset():
+    # The floor exists so a mistyped value cannot silently become a different control; below it the
+    # documented default applies rather than the floor. The same rule is asserted through the app
+    # by test_a_below_floor_rate_limit_falls_back_to_the_documented_default.
+    with _environment(RATE_LIMIT_MAX="0"):
+        assert security._int_env("RATE_LIMIT_MAX", 1000, minimum=1) == 1000
+
+
+def test_allowed_origins_drops_blank_entries():
+    # Spaces around the separators are an operator's spacing and an empty entry is not an origin;
+    # left in the list it would match nothing while appearing to permit something.
+    with _environment(CORS_ALLOWED_ORIGINS=" http://a.example , ,http://b.example "):
+        assert security._allowed_origins() == ["http://a.example", "http://b.example"]
+
+
+def test_tracked_key_cap_evicts_the_oldest_bucket_rather_than_refusing_a_new_client():
+    # The per-address map grows by one bucket for every source address seen, so it is capped, and
+    # at the cap the least recently used bucket goes. Two things follow, both observed here: a new
+    # client is served instead of being refused entry, and the evicted client's window restarts,
+    # which is why the first client is served again once it returns. The cap's floor is two, so
+    # two is the smallest cap that can evict anything.
+    first_client = {"x-forwarded-for": "198.51.100.1"}
+    second_client = {"x-forwarded-for": "198.51.100.2"}
+    third_client = {"x-forwarded-for": "198.51.100.3"}
+    with _environment(
+        RATE_LIMIT_MAX="1",
+        RATE_LIMIT_MAX_TRACKED="2",
+        RATE_LIMIT_WINDOW_SECONDS="3600",
+        TRUST_PROXY_HOPS="1",
+    ):
+        assert client.get("/health", headers=first_client).status_code == 200
+        assert client.get("/health", headers=first_client).status_code == 429
+        assert client.get("/health", headers=second_client).status_code == 200
+        assert client.get("/health", headers=third_client).status_code == 200
+        assert client.get("/health", headers=first_client).status_code == 200
+
+
+def test_sweep_runs_once_per_the_documented_interval(monkeypatch):
+    # The sweep is what stops the map from keeping expired buckets for the life of the process, and
+    # it runs on the documented request interval. It is observed through a recorder on the sweep
+    # itself, so no counter state is read.
+    sweeps = []
+    monkeypatch.setattr(security, "_sweep", sweeps.append)
+    with _environment():
+        for _ in range(security._SWEEP_INTERVAL - 1):
+            security._count_request()
+        assert sweeps == []
+        security._count_request()
+        assert len(sweeps) == 1
+        # The sweep re-arms the counter, so a second full interval passes before it runs again.
+        for _ in range(security._SWEEP_INTERVAL - 1):
+            security._count_request()
+        assert len(sweeps) == 1
+
+
+def test_an_elapsed_window_readmits_the_client():
+    # A bucket belongs to one window index, so a client refused in one window is admitted again in
+    # the next. The times are passed in rather than read from the clock, so nothing here waits for
+    # a window to elapse in real time.
+    with _environment():
+        assert security._hit("198.51.100.7", "global", 1, 60, 0.0, 10_000) is None
+        refusal = security._hit("198.51.100.7", "global", 1, 60, 0.0, 10_000)
+        assert refusal is not None
+        assert refusal > 0
+        security._sweep(60.0)
+        assert security._hit("198.51.100.7", "global", 1, 60, 60.0, 10_000) is None
 
 
 # --- input validation ------------------------------------------------------
@@ -242,6 +633,28 @@ def test_every_invalid_payload_is_refused_with_422():
         assert response.status_code == 422, (path, kwargs, response.text)
 
 
+def test_every_route_answers_with_exactly_loc_msg_and_type():
+    # Pydantic also renders `input`, `ctx` and `url`, so the handler that drops them is asserted on
+    # every body-accepting route: an exact key set is what catches one of them coming back, or
+    # `msg` being dropped.
+    for path, kwargs in ROUTE_REFUSALS:
+        response = client.post(path, **kwargs)
+        assert response.status_code == 422, (path, response.text)
+        entries = response.json()["detail"]
+        assert entries, path
+        for entry in entries:
+            assert set(entry) == {"loc", "msg", "type"}, (path, entry)
+            assert isinstance(entry["msg"], str) and entry["msg"], (path, entry)
+
+
+def _submitted_strings(kwargs):
+    """The string values the request submitted, read from the JSON body when it has one."""
+    payload = kwargs.get("json")
+    if not isinstance(payload, dict):
+        return ()
+    return tuple(value for value in payload.values() if isinstance(value, str))
+
+
 def test_validation_refusals_do_not_echo_the_submitted_values():
     for path, kwargs in INVALID_PAYLOADS:
         response = client.post(path, **kwargs)
@@ -250,12 +663,34 @@ def test_validation_refusals_do_not_echo_the_submitted_values():
             assert isinstance(entry, dict), (path, entry)
             assert "input" not in entry, (path, entry)
             assert "ctx" not in entry, (path, entry)
+        # The absent members are only half the property: a handler that folded the submitted value
+        # into `msg`, or into the response text some other way, would leave them absent and still
+        # reflect the input. Values shorter than four characters are left out because one occurs
+        # inside an error message's own vocabulary, which would assert a coincidence rather than a
+        # reflection.
+        for value in _submitted_strings(kwargs):
+            if len(value) >= 4:
+                assert value not in response.text, (path, value, response.text)
 
 
 def test_short_password_refusal_does_not_reflect_the_submitted_password():
     response = client.post("/users", json={"email": "short@example.com", "password": "1234567"})
     assert response.status_code == 422
     assert "1234567" not in response.text
+
+
+def test_login_refusals_do_not_echo_the_submitted_values():
+    # /login shares RegisterRequest with /users, so its two refusals carry the same non-reflection
+    # property: a malformed e-mail and an out-of-bound password neither of which may come back.
+    invalid_email = client.post(
+        "/login", json={"email": "not-an-email", "password": "correct-horse"}
+    )
+    assert invalid_email.status_code == 422
+    assert "not-an-email" not in invalid_email.text
+    assert "correct-horse" not in invalid_email.text
+    long_password = client.post("/login", json=dict(LOGIN_BODY, password="p" * 129))
+    assert long_password.status_code == 422
+    assert "p" * 129 not in long_password.text
 
 
 # --- frozen route contracts ------------------------------------------------
@@ -276,6 +711,13 @@ def test_unknown_product_is_refused_before_the_quantity_check():
 
 
 def test_order_without_a_product_id_is_refused_as_malformed():
+    # AAP §0.9.1 says a missing `product_id` still answers 404, but `product_id` was a required
+    # field before this work too: the pre-change and the delivered service both answer 422 for
+    # `{"quantity": 0}`, so 422 is the frozen behaviour and this case asserts it. The 404 that row
+    # names belongs only to an unknown identifier, asserted by
+    # test_unknown_product_is_refused_before_the_quantity_check and
+    # test_product_id_length_boundary_is_admitted; asserting 404 here would state a falsehood about
+    # both versions.
     response = client.post("/orders", json={"quantity": 0})
     assert response.status_code == 422
     assert any("product_id" in entry["loc"] for entry in response.json()["detail"])
@@ -317,6 +759,18 @@ def test_zero_price_and_zero_stock_are_admitted():
     assert response.status_code == 201
 
 
+def test_price_and_stock_at_their_ceiling_are_admitted():
+    # The upper bound refuses 1_000_000_001 in INVALID_PAYLOADS; the value at the bound itself must
+    # still be accepted, so the ceiling is shown to refuse only what is above it.
+    response = client.post(
+        "/products",
+        json={"name": "Ceiling", "price": 1_000_000_000, "stock": 1_000_000_000},
+    )
+    assert response.status_code == 201
+    assert response.json()["price"] == 1_000_000_000
+    assert response.json()["stock"] == 1_000_000_000
+
+
 def test_zero_priced_order_totals_zero():
     product = client.post("/products", json={"name": "Free sample", "price": 0, "stock": 1})
     assert product.status_code == 201
@@ -348,7 +802,30 @@ def test_malformed_login_body_is_deliberately_refused_before_the_credential_chec
     # junk input is refused as malformed instead of as a credential failure.
     response = client.post("/login", json={"email": "not-an-email", "password": "correct-horse"})
     assert response.status_code == 422
-    assert isinstance(response.json()["detail"], list)
+    entries = response.json()["detail"]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["loc"] == ["body", "email"]
+    assert entry["type"] == "value_error"
+    assert isinstance(entry["msg"], str) and entry["msg"]
+    assert "input" not in entry and "ctx" not in entry
+    assert "correct-horse" not in response.text
+
+
+def test_login_password_outside_the_length_bound_is_deliberately_refused():
+    # A password outside the 8..128 bound answered 401 before the body was validated; it is now
+    # refused as malformed, so the refusal replaced the credential failure rather than joining it.
+    refusals = (
+        ("1234567", "string_too_short"),
+        ("p" * 129, "string_too_long"),
+    )
+    for password, expected_type in refusals:
+        response = client.post("/login", json=dict(LOGIN_BODY, password=password))
+        assert response.status_code == 422, password
+        entries = response.json()["detail"]
+        assert len(entries) == 1, (password, entries)
+        assert entries[0]["loc"] == ["body", "password"], password
+        assert entries[0]["type"] == expected_type, (password, entries[0])
 
 
 def test_unregistered_login_still_answers_401():

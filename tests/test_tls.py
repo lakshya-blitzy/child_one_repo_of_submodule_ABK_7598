@@ -70,13 +70,34 @@ def _free_port():
         probe.close()
 
 
-def _child_environment(port, **settings):
-    """Build the child's environment: inherited values minus every ``TLS_*`` key, plus settings.
+# Every security setting the service reads that would otherwise be inherited from this process's
+# own environment, alongside the ``TLS_*`` keys the prefix test below catches.
+_SECURITY_ENVIRONMENT_NAMES = frozenset(
+    {
+        "AUTH_RATE_LIMIT_MAX",
+        "CORS_ALLOWED_ORIGINS",
+        "RATE_LIMIT_MAX",
+        "RATE_LIMIT_MAX_TRACKED",
+        "RATE_LIMIT_WINDOW_SECONDS",
+        "TRUST_PROXY_HOPS",
+    }
+)
 
-    An ambient ``TLS_*`` value would change the outcome of the case, so all of them are dropped
-    before the test applies its own. The copy leaves this process's environment untouched.
+
+def _child_environment(port, **settings):
+    """Build the child's environment from an explicit minimum: settings, not the shell's.
+
+    The case must observe the transport it configures, so a setting inherited from the operator's
+    shell would decide the limiter's or CORS's behaviour instead: an ambient ``TLS_*`` key, a low
+    ``RATE_LIMIT_MAX`` or a foreign allowlist would change what the child does before this module
+    applies the case's own settings. Every one of them is therefore dropped first, leaving only
+    ``PORT`` plus what the case sets. The copy leaves this process's environment untouched.
     """
-    env = {key: value for key, value in os.environ.items() if not key.startswith("TLS_")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("TLS_") and key not in _SECURITY_ENVIRONMENT_NAMES
+    }
     env["PORT"] = str(port)
     env.update(settings)
     return env
@@ -108,8 +129,13 @@ def _mint_certificate(directory):
         text=True,
         timeout=60,
     )
-    if result.returncode != 0 or not cert.is_file() or not key.is_file():
-        pytest.skip(f"could not mint a throwaway certificate: {result.stderr}")
+    # A failed mint is a defect in this run rather than an absent capability, so it fails the cases
+    # that need the certificate instead of skipping them: only the absent binary above is a skip, and
+    # anything reaching here that does not produce both files would silently remove the transport
+    # control from the suite's coverage.
+    assert result.returncode == 0, f"openssl could not mint a throwaway certificate: {result.stderr}"
+    missing = [str(path) for path in (cert, key) if not path.is_file()]
+    assert not missing, f"openssl exited 0 without writing {missing}: {result.stderr}"
     return cert, key
 
 
@@ -244,9 +270,20 @@ def test_plaintext_request_to_the_tls_port_is_not_served(tmp_path):
         # The handshake fails, so there is no HTTP response at all: not a 200, and deliberately not
         # a redirect, since a redirect would itself have to be served in cleartext and would confirm
         # the endpoint. The subclass is left unasserted because it depends on how the connection is
-        # aborted.
+        # aborted. What settles that the refusal is the handshake's, and not a connection refused by
+        # a child that had already exited, is the child's liveness on both sides of the attempt.
+        assert service.process.poll() is None, service.output()
         with pytest.raises(httpx.HTTPError):
             httpx.get(f"http://127.0.0.1:{port}/health", timeout=REQUEST_TIMEOUT_SECONDS)
+        assert service.process.poll() is None, service.output()
+        # The same listener still serves TLS once the plaintext attempt has been refused, so the
+        # port is being held by a live listener whose handshake turned the request away.
+        response = httpx.get(
+            f"{service.base_url}/health",
+            verify=False,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        assert response.status_code == 200
     finally:
         _stop_service(service)
 
@@ -272,3 +309,33 @@ def test_half_configured_tls_pair_exits_non_zero(tmp_path):
         # to serving the traffic in cleartext.
         assert result.returncode != 0, (settings, combined)
         assert missing in combined, (settings, combined)
+
+
+def test_tls_path_misconfiguration_is_refused_before_binding(tmp_path):
+    key = tmp_path / "key.pem"
+    key.write_text("an existing file that is not a key\n", encoding="utf-8")
+    for settings in (
+        # A path that is present but blank is a configuration error rather than an absent setting:
+        # reading it as unset would serve cleartext to the operator who declared TLS.
+        {"TLS_ENABLED": "1", "TLS_CERT_FILE": "   ", "TLS_KEY_FILE": "  "},
+        # A path that names nothing is refused by name instead of surfacing as an unhandled
+        # FileNotFoundError traceback out of uvicorn's own configuration loading.
+        {"TLS_CERT_FILE": str(tmp_path / "absent.pem"), "TLS_KEY_FILE": str(key)},
+    ):
+        result = subprocess.run(
+            [sys.executable, "-m", "app"],
+            cwd=str(SERVICE_ROOT),
+            env=_child_environment(_free_port(), **settings),
+            capture_output=True,
+            text=True,
+            timeout=READY_TIMEOUT_SECONDS + 5,
+            check=False,
+        )
+        combined = result.stdout + result.stderr
+        # As with the half-configured pair, the child exits before binding, so the non-zero exit code
+        # with the offending variable named is the proof that the misconfiguration is refused rather
+        # than served as cleartext; the absent traceback is what keeps the refusal the launcher's own
+        # message rather than a framework one.
+        assert result.returncode != 0, (settings, combined)
+        assert "TLS_CERT_FILE" in combined, (settings, combined)
+        assert "Traceback" not in combined, (settings, combined)
