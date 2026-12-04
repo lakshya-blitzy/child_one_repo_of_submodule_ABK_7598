@@ -1,22 +1,29 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, EmailStr
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, EmailStr, Field
 from uuid import uuid4
 
+from app.security import install_security
+
 app = FastAPI(title="Customer Orders API")
+install_security(app)
 users, products, orders = {}, {}, {}
 
 class RegisterRequest(BaseModel):
-    email: str
-    password: str
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
 
 class ProductRequest(BaseModel):
-    name: str
-    price: float
-    stock: int
+    name: str = Field(min_length=1, max_length=200)
+    price: float = Field(ge=0, le=1_000_000_000, allow_inf_nan=False)
+    stock: int = Field(ge=0, le=1_000_000_000)
 
 class OrderRequest(BaseModel):
-    product_id: str
-    quantity: int
+    product_id: str = Field(min_length=1, max_length=64)
+    # No lower bound: a non-positive quantity is refused by the route's own
+    # 400 "quantity must be positive" branch, which the API contract fixes.
+    quantity: int = Field(le=1_000_000)
 
 @app.get("/health")
 def health():
@@ -71,3 +78,23 @@ def get_order(order_id: str):
     if order_id not in orders:
         raise HTTPException(404, "order not found")
     return orders[order_id]
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    # Only loc, msg and type are kept: Pydantic also renders `input`, `ctx` and
+    # `url`, and those echo the submitted value back to the caller — on
+    # POST /users and POST /login that value is the password.
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": [
+                {
+                    "loc": list(error["loc"]),
+                    "msg": error["msg"],
+                    "type": error["type"],
+                }
+                for error in exc.errors()
+            ]
+        },
+    )
+

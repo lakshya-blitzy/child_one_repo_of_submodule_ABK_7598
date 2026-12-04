@@ -12,7 +12,7 @@ def test_health_probe():
     assert client.get("/health").json() == {"status": "ok"}
 
 def test_register_route_creates_user():
-    response = client.post("/users", json={"email": "a@example.com", "password": "pw"})
+    response = client.post("/users", json={"email": "a@example.com", "password": "pw123456"})
     assert response.status_code == 201
     assert response.json()["email"] == "a@example.com"
 
