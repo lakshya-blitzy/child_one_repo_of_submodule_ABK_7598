@@ -15,6 +15,7 @@ sets it while this process keeps serving plaintext behind that proxy.
 import os
 import ssl
 import sys
+from typing import NoReturn
 
 import uvicorn
 
@@ -44,6 +45,22 @@ def _tls_path(name: str) -> str:
         print(f"{name} is set but blank; refusing to start", file=sys.stderr)
         sys.exit(1)
     return path
+
+
+def _refuse_passphrase_prompt() -> NoReturn:
+    """Refuse to let OpenSSL ask a terminal for a passphrase.
+
+    Handed to ``SSLContext.load_cert_chain`` in place of ``None`` when
+    ``TLS_KEY_PASSWORD`` is unset. ``None`` leaves OpenSSL's own callback armed, so an
+    encrypted key makes it prompt on the terminal this process inherited and wait
+    there for as long as the terminal stays attached, instead of failing closed.
+    Raising refuses that prompt and turns the encrypted key into the same load error
+    every other unloadable pair takes; OpenSSL never calls it for an unencrypted key,
+    so only a key that needs a password it was not given reaches it.
+    """
+    raise ssl.SSLError(
+        ssl.SSL_ERROR_SSL, "TLS_KEY_PASSWORD is not set and the key is encrypted"
+    )
 
 
 def _tls_settings() -> dict[str, str] | None:
@@ -85,7 +102,12 @@ def _tls_settings() -> dict[str, str] | None:
     # that does not match the certificate exits naming the variables involved
     # instead of as a traceback out of the same stdlib call inside uvicorn.
     try:
-        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(certfile, keyfile, password or None)
+        # A password is passed as the operator's string when it is set and as a callable
+        # that refuses when it is not: ``None`` leaves OpenSSL's own terminal prompt armed,
+        # so a terminal-attached launch would block there instead of failing closed.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            certfile, keyfile, password or _refuse_passphrase_prompt
+        )
     except (OSError, ssl.SSLError) as error:
         print(
             "TLS_CERT_FILE and TLS_KEY_FILE could not be loaded as a certificate and key"

@@ -61,10 +61,11 @@ The existing `400`, `401`, `404` and `409` bodies are unchanged.
 
 ### Behaviour changes for existing clients
 
-Two refusals change, both because `/users` and `/login` share one request model:
+Three changes reach existing clients, the first two because `/users` and `/login` share one request model:
 
 - A registration password shorter than 8 characters, or longer than 128, now answers `422` instead of `201`.
 - `POST /login` with a syntactically invalid e-mail address, or with a password outside those bounds, now answers `422` instead of `401`. A well-formed e-mail address with the wrong password still answers `401 {"detail":"invalid credentials"}`.
+- Every `422` body now carries only `loc`, `msg` and `type`: the `input`, `ctx` and `url` members FastAPI returned previously are gone, so a client that read them must stop.
 
 Treat any refusal on `/login` as "not authenticated" rather than keying on `401` alone.
 
@@ -79,7 +80,7 @@ The certificate and private key are supplied per launch through `TLS_CERT_FILE` 
 ## Existing tests
 `pytest -q`
 
-`tests/test_tls.py` holds four HTTPS cases and skips as a whole without `openssl` on `PATH`: three of them mint a throwaway certificate and the fourth asserts the launcher's refusal of a bad TLS path without minting one, so a run on a machine without `openssl` reports all four as skipped instead of running them.
+`tests/test_tls.py` holds six HTTPS cases and skips as a whole without `openssl` on `PATH`: five of them mint a throwaway certificate — two of those under a passphrase — and the sixth asserts the launcher's refusal of a bad TLS path without minting one, so a run on a machine without `openssl` reports all six as skipped instead of running them.
 
 ## Deliberate analysis gaps
-The suite exercises individual routes through FastAPI TestClient, and the four HTTPS cases in `tests/test_tls.py` cover the transport control at process level by spawning `python -m app`: two serve a real TLS listener — the handshake, its HSTS header and the health body, and the plaintext request to that same port refused while the listener stays up — and two assert the launcher's fail-closed refusal of a half-configured pair or of a blank or unreadable path before anything binds. It does not yet prove a real HTTP customer purchase journey from a separately running service, nor a browser/storefront journey. Important untested behaviour includes duplicate registration, stock decrement across the complete workflow and a non-zero computed order total — only the zero-priced total is asserted.
+The suite exercises individual routes through FastAPI TestClient, and the six HTTPS cases in `tests/test_tls.py` cover the transport control at process level by spawning `python -m app`: three serve a real TLS listener — the handshake, its HSTS header and the health body; the plaintext request to that same port refused while the listener stays up; and an encrypted key served when `TLS_KEY_PASSWORD` carries its passphrase — and three assert the launcher's fail-closed refusal of a half-configured pair, of a blank or unreadable path, or of an encrypted key with no `TLS_KEY_PASSWORD`, all before anything binds, the last of them with a terminal attached to the child's stdin so that the absence of OpenSSL's passphrase prompt is observed rather than assumed. It does not yet prove a real HTTP customer purchase journey from a separately running service, nor a browser/storefront journey. Important untested behaviour includes duplicate registration, stock decrement across the complete workflow and a non-zero computed order total — only the zero-priced total is asserted.

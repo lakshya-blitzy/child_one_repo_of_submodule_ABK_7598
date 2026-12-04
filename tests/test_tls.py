@@ -4,7 +4,9 @@ The transport control lives in the launcher ``app.__main__`` and in uvicorn's SS
 ``TestClient`` can exercise it: every other case in this suite drives the app in-process, and this
 module instead spawns ``python -m app`` and addresses it over loopback TCP. A real handshake is
 completed against it, a plaintext request to the same port is shown to be unanswered, and a
-half-configured certificate/key pair is shown to stop the process rather than serve cleartext.
+half-configured certificate/key pair is shown to stop the process rather than serve cleartext. A
+passphrase-protected key is shown both ways as well: refused without prompting when
+``TLS_KEY_PASSWORD`` is unset, and served when it is.
 
 The certificate is a throwaway self-signed one minted with ``openssl`` under ``tmp_path`` seconds
 before it is used. Issuance, renewal and custody of a real certificate are deployment obligations
@@ -12,6 +14,7 @@ this code cannot supply, so nothing here asserts anything about a certificate's 
 """
 
 import os
+import pty
 import shutil
 import socket
 import subprocess
@@ -33,6 +36,9 @@ ATTEMPT_TIMEOUT_SECONDS = 2.0
 REQUEST_TIMEOUT_SECONDS = 5.0
 STOP_TIMEOUT_SECONDS = 5.0
 HSTS = "max-age=31536000; includeSubDomains"
+# The passphrase the encrypted-key cases mint their key under. A fixture rather than a secret:
+# the key it protects is a throwaway minted under ``tmp_path`` and discarded with the run.
+ENCRYPTED_KEY_PASSPHRASE = "throwaway-passphrase-for-the-encrypted-key"
 
 # Minting a certificate is an environment capability, not the behaviour under test: without
 # ``openssl`` the module skips with this reason instead of failing.
@@ -103,10 +109,16 @@ def _child_environment(port, **settings):
     return env
 
 
-def _mint_certificate(directory):
-    """Mint a self-signed certificate and key under ``directory``, returning both paths."""
+def _mint_certificate(directory, passphrase=None):
+    """Mint a self-signed certificate and key under ``directory``, returning both paths.
+
+    The key is minted unencrypted unless ``passphrase`` is given, in which case it is encrypted
+    under it: ``-nodes`` and ``-passout`` are mutually exclusive, so the flag the encrypted-key
+    cases need replaces the one every other case takes.
+    """
     cert = directory / "cert.pem"
     key = directory / "key.pem"
+    key_encryption = ["-nodes"] if passphrase is None else ["-passout", f"pass:{passphrase}"]
     result = subprocess.run(
         [
             "openssl",
@@ -114,7 +126,7 @@ def _mint_certificate(directory):
             "-x509",
             "-newkey",
             "rsa:2048",
-            "-nodes",
+            *key_encryption,
             "-keyout",
             str(key),
             "-out",
@@ -202,8 +214,12 @@ def _wait_until_ready(service):
     )
 
 
-def _start_service(cert, key, port):
-    """Start the service over TLS on ``port`` and wait until it answers, or fail with its output."""
+def _start_service(cert, key, port, **settings):
+    """Start the service over TLS on ``port`` and wait until it answers, or fail with its output.
+
+    ``settings`` joins the pair and the HSTS switch in the child's environment, which is how the
+    encrypted-key case hands the child the passphrase its key was minted under.
+    """
     env = _child_environment(
         port,
         TLS_CERT_FILE=str(cert),
@@ -211,6 +227,7 @@ def _start_service(cert, key, port):
         # The operator's declaration that this process is reachable over TLS, which is the only
         # gate on Strict-Transport-Security in app.security.
         TLS_ENABLED="1",
+        **settings,
     )
     process = subprocess.Popen(
         [sys.executable, "-m", "app"],
@@ -286,6 +303,64 @@ def test_plaintext_request_to_the_tls_port_is_not_served(tmp_path):
         assert response.status_code == 200
     finally:
         _stop_service(service)
+
+
+def test_encrypted_key_serves_tls_when_the_password_is_set(tmp_path):
+    cert, key = _mint_certificate(tmp_path, passphrase=ENCRYPTED_KEY_PASSPHRASE)
+    port = _free_port()
+    service = _start_service(cert, key, port, TLS_KEY_PASSWORD=ENCRYPTED_KEY_PASSPHRASE)
+    try:
+        # The passphrase reaches the load as the operator's own string, so an encrypted key is
+        # served exactly as an unencrypted one is: only the launch that supplies no passphrase is
+        # refused, and the refusal must not cost the honoured path its listener.
+        response = httpx.get(
+            f"{service.base_url}/health",
+            verify=False,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+    finally:
+        _stop_service(service)
+
+
+def test_encrypted_key_without_password_is_refused_without_prompting(tmp_path):
+    cert, key = _mint_certificate(tmp_path, passphrase=ENCRYPTED_KEY_PASSPHRASE)
+    # The terminal on the child's stdin is the reproduction rather than a detail: OpenSSL prompts
+    # for the passphrase on the terminal it inherits, so a launch attached to one waits on that
+    # prompt instead of exiting, while a launch with a closed stdin already refused the load.
+    master, slave = pty.openpty()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "app"],
+            cwd=str(SERVICE_ROOT),
+            env=_child_environment(
+                _free_port(),
+                TLS_CERT_FILE=str(cert),
+                TLS_KEY_FILE=str(key),
+            ),
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            output = process.communicate(timeout=READY_TIMEOUT_SECONDS + 5)[0]
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output = process.communicate()[0]
+            pytest.fail(
+                "the launcher neither served nor refused an encrypted key with a terminal on "
+                "stdin and TLS_KEY_PASSWORD unset: it waited on the passphrase prompt\n" + output
+            )
+    finally:
+        os.close(slave)
+        os.close(master)
+    # The refusal is the launcher's own: it names the variable that would fix the launch, and the
+    # prompt OpenSSL would have printed on the attached terminal appears nowhere in the output.
+    assert process.returncode != 0, output
+    assert "TLS_KEY_PASSWORD" in output, output
+    assert "Enter PEM pass phrase" not in output, output
 
 
 def test_half_configured_tls_pair_exits_non_zero(tmp_path):
