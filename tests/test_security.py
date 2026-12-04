@@ -333,8 +333,9 @@ def test_preflight_from_allowed_origin_is_accepted():
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == ALLOWED_ORIGIN
     assert _cors_tokens(response, "access-control-allow-methods") == {"get", "post"}
-    # Starlette sends its safelisted headers beside the configured one, so the exact token is
-    # asserted as a member of the set rather than as the whole value.
+    # The service configures content-type alone, and the response advertises the configured list
+    # alone: Starlette's safelisted union is only the framework's internal request-header
+    # admission check. So the tokens are checked here, and the exact value in the sibling case.
     assert "content-type" in _cors_tokens(response, "access-control-allow-headers")
     assert response.headers.get("access-control-max-age") == "600"
     # Credentials are off because the service issues no cookie or session.
@@ -596,6 +597,37 @@ def test_client_key_resolves_the_address_the_proxy_declaration_names(hops, forwa
     assert security._client_key(_scope(headers), hops) == expected
 
 
+def test_a_substituted_client_address_is_one_shared_bucket_and_warns_once(capsys):
+    # A server that rewrites the ASGI client address from X-Forwarded-For — uvicorn's proxy-header
+    # handling, which the explicit launch form leaves on — loses the peer port in doing so, while an
+    # established connection always carries one. At the documented default of no declared hops an
+    # address with no port and a forwarding field beside it was never observed on the wire, so two
+    # different supplied values are one key rather than two buckets the caller minted.
+    keys = []
+    for supplied in ("203.0.113.1", "203.0.113.2"):
+        scope = _scope((("x-forwarded-for", supplied),))
+        scope["client"] = (supplied, 0)
+        keys.append(security._client_key(scope, 0))
+    assert keys[0] == keys[1]
+    assert keys[0] != "203.0.113.1"
+    # One warning names the three ways to restore per-client keying, and only the first substituted
+    # request prints it: an operator gets one line, not one per request.
+    warning = capsys.readouterr().err
+    assert "python -m app" in warning and "--no-proxy-headers" in warning
+    assert "FORWARDED_ALLOW_IPS" in warning
+    again = _scope((("x-forwarded-for", "203.0.113.5"),))
+    again["client"] = ("203.0.113.5", 0)
+    assert security._client_key(again, 0) == keys[0]
+    assert capsys.readouterr().err == ""
+    # Nothing else moves. A real peer port is the transport's own address, so it stays the key even
+    # beside a forwarding header, and a declared hop keeps its positional pick.
+    transmitted = _scope((("x-forwarded-for", "203.0.113.3"),))
+    assert security._client_key(transmitted, 0) == "10.0.0.1"
+    declared = _scope((("x-forwarded-for", "203.0.113.4"),))
+    declared["client"] = ("203.0.113.4", 0)
+    assert security._client_key(declared, 1) == "203.0.113.4"
+
+
 # --- limiter configuration and store guards ---------------------------------
 
 
@@ -613,6 +645,54 @@ def test_int_env_treats_a_value_below_its_floor_as_unset():
     # by test_a_below_floor_rate_limit_falls_back_to_the_documented_default.
     with _environment(RATE_LIMIT_MAX="0"):
         assert security._int_env("RATE_LIMIT_MAX", 1000, minimum=1) == 1000
+
+
+@pytest.mark.parametrize("raw", ("+5", "1_000", "\u0661\u0662", "0x10", "2w"))
+def test_int_env_accepts_a_run_of_ascii_decimal_digits_only(raw):
+    # int() takes a leading "+", digit-group underscores and a decimal digit of any script, and the
+    # Node reader for the same variables takes none of them, so a shared value would mean one thing
+    # here and the documented default there: TRUST_PROXY_HOPS="+1" would hand this limiter a
+    # caller-supplied forwarding entry while the other service stayed on the socket peer. The pair
+    # of Arabic-Indic digits is twelve in a non-ASCII script, the spelling only a Unicode-aware
+    # digit class would admit. The default is one no spelling here parses to, so the lenient reader
+    # this closes cannot satisfy a case by coincidence.
+    with _environment(AUTH_RATE_LIMIT_MAX=raw):
+        assert security._int_env("AUTH_RATE_LIMIT_MAX", 10, minimum=0) == 10
+
+
+@pytest.mark.parametrize("raw, expected", ((str(2**53 - 1), 2**53 - 1), (str(2**53), 1000)))
+def test_int_env_bounds_a_count_at_the_largest_integer_both_readers_accept(raw, expected):
+    # The Node reader falls back above Number.MAX_SAFE_INTEGER rather than configure a count it
+    # cannot represent exactly, so the same ceiling applies here: a value above it falls back to
+    # the documented default instead of configuring a limiter nobody intended.
+    with _environment(RATE_LIMIT_MAX=raw):
+        assert security._int_env("RATE_LIMIT_MAX", 1000, minimum=0) == expected
+
+
+def test_a_window_above_the_node_ceiling_falls_back_to_the_documented_default():
+    # The Node reader refuses a window above 2**31-1 ms, so 2147484 s — one second past the largest
+    # whole second inside it — cannot mean a different thing here: it falls back to the 60-second
+    # default. A window that never rolled over would report a delay in the order of the value
+    # itself, so the refusal's Retry-After being at most a minute is what shows the default window.
+    with _environment(RATE_LIMIT_MAX="1", RATE_LIMIT_WINDOW_SECONDS="2147484"):
+        admitted = client.get("/health")
+        refused = client.get("/health")
+        assert admitted.status_code == 200
+        assert refused.status_code == 429
+        assert int(refused.headers["retry-after"]) <= 60
+
+
+def test_a_window_at_the_node_ceiling_is_honoured():
+    # 2147483 s is inside the Node ceiling — its millisecond value is 2147483000 — so it is
+    # accepted rather than capped. The refusal's delay is then in the order of the window itself,
+    # far above a minute, which is what makes the ceiling a boundary between the two services
+    # rather than a blanket cap on long windows.
+    with _environment(RATE_LIMIT_MAX="1", RATE_LIMIT_WINDOW_SECONDS="2147483"):
+        admitted = client.get("/health")
+        refused = client.get("/health")
+        assert admitted.status_code == 200
+        assert refused.status_code == 429
+        assert int(refused.headers["retry-after"]) > 60
 
 
 def test_allowed_origins_drops_blank_entries():

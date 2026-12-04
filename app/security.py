@@ -20,6 +20,8 @@ rather than on the next request.
 from __future__ import annotations
 
 import os
+import re
+import sys
 import time
 from collections import OrderedDict
 from typing import Any
@@ -40,10 +42,37 @@ __all__ = [
 
 # --- environment readers ---------------------------------------------------
 
+# The largest integer either reader accepts: ``Number.MAX_SAFE_INTEGER`` on the Node side, above
+# which that reader falls back because a larger double cannot be told apart from its neighbours.
+# Applying the same bound here keeps one value meaning one thing on both services, and makes a
+# count above it fall back to the documented default rather than configure a limiter nobody
+# intended.
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+# The longest window this service accepts, in seconds. The Node reader rejects a window above
+# ``MAX_RATE_LIMIT_WINDOW_MS`` (2**31-1 milliseconds), so 2147483 s — whose millisecond value is
+# 2147483000 — is the largest whole second inside that ceiling and 2147484 s is outside it. Both
+# services therefore accept exactly the same set of windows, and a longer one falls back to the
+# documented default instead of configuring a window that never rolls over.
+_MAX_RATE_LIMIT_WINDOW_SECONDS = (2**31 - 1) // 1000
+
+# A whole-number setting is a run of ASCII decimal digits and nothing else. ``[0-9]`` rather than
+# ``\d`` because Python's ``\d`` is Unicode-aware and matches a decimal digit of any script, which
+# is precisely the divergence being closed: ``int()`` takes ``"+5"``, ``"1_000"`` and ``"١٢"``, and
+# the Node reader for the same variables accepts none of them, so one shared value could configure
+# two different controls — ``TRUST_PROXY_HOPS="+1"`` would hand this limiter a caller-supplied
+# forwarding entry while the other service stayed on the socket peer.
+_ASCII_DIGITS = re.compile(r"[0-9]+")
+
+
 def _int_env(
-    name: str, default: int, minimum: int = 0, maximum: int | None = None
+    name: str, default: int, minimum: int = 0, maximum: int = _MAX_SAFE_INTEGER
 ) -> int:
     """Read an integer setting, falling back to ``default`` when absent or unusable.
+
+    The whole trimmed value must be a run of ASCII decimal digits, which is the acceptance the
+    Node reader applies to the same names: a leading ``+``, digit-group underscores and non-ASCII
+    digits are refused here as they are there, so a shared variable cannot mean two things.
 
     An unparsable or blank value and a value below ``minimum`` both behave exactly as
     if the variable were unset. Falling back to ``default`` rather than to the floor
@@ -51,18 +80,19 @@ def _int_env(
     away from a typo would leave a one-bucket store or a near deny-all limiter in
     place of the documented bound, silently and in the opposite direction to the one
     the operator intended. A value above ``maximum`` also falls back to ``default``,
-    for a setting whose range the control cannot honour.
+    for a setting whose range the control cannot honour; ``maximum`` defaults to the
+    largest integer both readers accept.
     """
     raw = os.environ.get(name)
     if raw is None:
         return default
-    try:
-        value = int(str(raw).strip())
-    except (TypeError, ValueError):
+    text = raw.strip()
+    if not _ASCII_DIGITS.fullmatch(text):
         return default
+    value = int(text, 10)
     if value < minimum:
         return default
-    if maximum is not None and value > maximum:
+    if value > maximum:
         return default
     return value
 
@@ -258,6 +288,13 @@ _AUTH_SCOPE = "auth"
 _LOGIN_PATH = "/login"
 _UNKNOWN_CLIENT = "unknown"
 
+# The key a request is counted under when the address in its scope was substituted from the caller's
+# forwarding header. Every request through an undeclared proxy shares this one bucket, which is what
+# the default really means once a server in front of the application rewrites the address: the bound
+# stays enforced, and the caller cannot mint a bucket per request by varying the header. A name
+# rather than an address, so it cannot collide with a peer that reports one.
+_FORWARDED_CLIENT = "forwarded"
+
 # The most proxy hops this service trusts, the same ceiling the Node service applies. A
 # chain longer than this cannot be verified by an operator, and past it the positional
 # pick lands on an entry the caller supplied: the header is caller-controlled, so a
@@ -296,6 +333,34 @@ def _header(scope: Scope, name: bytes) -> str:
     )
 
 
+# Whether the substitution warning has already been printed. One line per process names the fix
+# once; a line per request would flood the output of a service that is otherwise serving correctly.
+_forwarded_client_warned = False
+
+
+def _warn_forwarded_client() -> None:
+    """Warn once, on stderr, that the client address came from a caller-supplied header.
+
+    A single ``print`` rather than a logging framework, because this service has none and the
+    operator needs the remedy rather than an event stream. Every remedy is named because each suits
+    a different launch: the primary entrypoint switches uvicorn's rewrite off itself, while the
+    explicit ``uvicorn app.main:app`` form takes the flag or the empty allow-list.
+    """
+    global _forwarded_client_warned
+    if _forwarded_client_warned:
+        return
+    _forwarded_client_warned = True
+    print(
+        "warning: the client address for rate limiting was taken from X-Forwarded-For, which the"
+        " caller supplies: a server in front of this application replaced the socket peer before"
+        " any application middleware ran. Every request through it now shares one rate-limit"
+        " bucket while TRUST_PROXY_HOPS is 0. Start the service as `python -m app`, pass uvicorn"
+        ' --no-proxy-headers, or set FORWARDED_ALLOW_IPS="" to key each client on its own socket'
+        " peer again.",
+        file=sys.stderr,
+    )
+
+
 def _client_key(scope: Scope, trust_proxy_hops: int) -> str:
     """Resolve the address the counter is keyed on.
 
@@ -309,6 +374,16 @@ def _client_key(scope: Scope, trust_proxy_hops: int) -> str:
     at all and the socket peer is used: an under-supplied header is as
     caller-controlled as an over-supplied one, so a caller that leaves hops out of
     it cannot pick the key either.
+
+    A substituted address is recognisable without trusting the header at all. An
+    established connection always carries a peer port, and a server that rewrites the
+    address from ``X-Forwarded-For`` loses it — uvicorn's proxy-header handling sets it
+    to ``0`` — so with no proxy declared an address that carries no port while a
+    forwarded field is present was never observed on the wire. Every such request is
+    counted on one shared key instead: the default's bound stays enforced whatever the
+    caller writes, and a caller cannot mint a bucket per request. That rewrite cannot be
+    switched off from inside the application, so the first such request also emits the
+    one warning that names how to restore per-client keying.
     """
     client = scope.get("client")
     peer = client[0] if client else ""
@@ -320,6 +395,9 @@ def _client_key(scope: Scope, trust_proxy_hops: int) -> str:
         ]
         if len(parts) >= trust_proxy_hops:
             return parts[len(parts) - trust_proxy_hops]
+    elif peer and not client[1] and _header(scope, b"x-forwarded-for"):
+        _warn_forwarded_client()
+        return _FORWARDED_CLIENT
     return peer or _UNKNOWN_CLIENT
 
 
@@ -469,9 +547,21 @@ def install_security(app) -> None:
     # default rather than to the floor, and the tracked cap's floor is 2 because the
     # global and the POST /login counters share one map — below that they would
     # evict each other on every request, so neither bound could ever trip.
+    #
+    # Every numeric setting goes through _int_env, so it accepts a run of ASCII decimal
+    # digits only — no leading "+", no digit-group "_" and no non-ASCII digit — and a
+    # value means the same thing here as in the Node service. Each is also bounded at
+    # both ends of its own range: a count above the largest integer both readers accept
+    # falls back, and so does a window above 2147483 s, the largest whole second inside
+    # the Node reader's 2**31-1 ms ceiling.
     app.add_middleware(
         RateLimitMiddleware,
-        window_seconds=_int_env("RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1),
+        window_seconds=_int_env(
+            "RATE_LIMIT_WINDOW_SECONDS",
+            60,
+            minimum=1,
+            maximum=_MAX_RATE_LIMIT_WINDOW_SECONDS,
+        ),
         limit=_int_env("RATE_LIMIT_MAX", 1000, minimum=0),
         auth_limit=_int_env("AUTH_RATE_LIMIT_MAX", 10, minimum=0),
         max_tracked=_int_env("RATE_LIMIT_MAX_TRACKED", 10000, minimum=2),
@@ -484,11 +574,15 @@ def install_security(app) -> None:
 
 
 def reset_rate_limits() -> None:
-    """Forget every counter and the sweep position.
+    """Forget every counter, the sweep position and the substitution warning.
 
     The counters are process state and the test process is shared between cases,
-    so a suite calls this between cases to start each one from a clean budget.
+    so a suite calls this between cases to start each one from a clean budget. Whether
+    the substitution warning has been printed is process state of the same kind, so it
+    is forgotten here too: a case that asserts the warning prints depends on it not
+    having been printed by whichever case ran before.
     """
-    global _requests_since_sweep
+    global _forwarded_client_warned, _requests_since_sweep
     _buckets.clear()
     _requests_since_sweep = 0
+    _forwarded_client_warned = False

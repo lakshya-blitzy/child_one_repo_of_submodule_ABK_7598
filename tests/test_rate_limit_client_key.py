@@ -7,8 +7,10 @@ client address alone: uvicorn rewrites ``scope["client"]`` from ``X-Forwarded-Fo
 loopback peer when its own ``proxy_headers`` handling is on, which is the default, and it does so
 before any application middleware runs. The header would then be the limiter's key, and one
 caller could mint a fresh bucket with every request. No ``TestClient`` case can observe that,
-because ``TestClient`` never passes through uvicorn's middleware stack, so both cases here spawn
-``python -m app`` on a port they reserve and drive it over loopback TCP.
+because ``TestClient`` never passes through uvicorn's middleware stack, so every case here spawns
+a real server on a port it reserves and drives it over loopback TCP: two spawn ``python -m app``,
+which switches that handling off, and one spawns the explicit ``uvicorn app.main:app`` form left
+unflagged, which cannot be switched off from inside the application.
 
 The readiness probe is a bare TCP connect rather than a request, so waiting for the child costs
 its rate limit no budget: how many requests one address may make is the whole subject here.
@@ -34,13 +36,24 @@ REQUEST_TIMEOUT_SECONDS = 5.0
 STOP_TIMEOUT_SECONDS = 5.0
 
 HEALTH_PATH = "/health"
+LOGIN_PATH = "/login"
+# A syntactically valid address and a password inside the 8..128 bound, so the login reaches the
+# credential check and answers 401 rather than being refused as malformed.
+LOGIN_BODY = {"email": "nobody@example.com", "password": "wrongpassword"}
 TOO_MANY_REQUESTS = {"detail": "too many requests"}
 
+# The primary launcher, which passes ``proxy_headers=False`` to uvicorn. A case that asserts on the
+# explicit uvicorn form supplies that command instead, because it is a different launch path.
+_DEFAULT_COMMAND = ("-m", "app")
+
 # Settings inherited from this process would change what these cases observe: the limits are set
-# per case, and an ambient proxy declaration, window length or TLS configuration would alter the
-# key, the window or the listener the child serves.
+# per case, and an ambient proxy declaration, forwarded-allow list, window length or TLS
+# configuration would alter the key, the window or the listener the child serves.
 _CHILD_SETTINGS = (
     "AUTH_RATE_LIMIT_MAX",
+    # uvicorn reads this to decide which peers it trusts for ``X-Forwarded-For``; an ambient value
+    # could make the unflagged-form case vacuous by stopping the rewrite it exists to observe.
+    "FORWARDED_ALLOW_IPS",
     "RATE_LIMIT_MAX",
     "RATE_LIMIT_MAX_TRACKED",
     "RATE_LIMIT_WINDOW_SECONDS",
@@ -141,10 +154,15 @@ def _wait_until_listening(service):
     )
 
 
-def _start_service(port, **settings):
-    """Start ``python -m app`` on ``port`` and wait until it listens, or fail with its output."""
+def _start_service(port, command=_DEFAULT_COMMAND, **settings):
+    """Start the service on ``port`` and wait until it listens, or fail with its output.
+
+    ``command`` is the child's argument list after the interpreter: the primary launcher by
+    default, and the explicit uvicorn form for the case that asserts on a launch path where
+    uvicorn's own proxy-header handling sits in front of the application.
+    """
     process = subprocess.Popen(
-        [sys.executable, "-m", "app"],
+        [sys.executable, *command],
         cwd=str(SERVICE_ROOT),
         env=_child_environment(port, **settings),
         stdout=subprocess.PIPE,
@@ -187,6 +205,19 @@ def _get_health(service, forwarded_for):
         raise RuntimeError(f"GET {HEALTH_PATH} failed: {error!r}\n{service.output()}") from error
 
 
+def _post_login(service, forwarded_for):
+    """POST ``/login`` with a wrong password once, offering ``forwarded_for`` as that header."""
+    try:
+        return httpx.post(
+            f"{service.base_url}{LOGIN_PATH}",
+            json=LOGIN_BODY,
+            headers={"X-Forwarded-For": forwarded_for},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    except httpx.HTTPError as error:
+        raise RuntimeError(f"POST {LOGIN_PATH} failed: {error!r}\n{service.output()}") from error
+
+
 def test_undeclared_hops_ignore_the_forwarding_header():
     """At the default ``TRUST_PROXY_HOPS``, three spoofed addresses are one socket peer.
 
@@ -223,3 +254,33 @@ def test_declared_hops_key_the_counter_on_the_forwarding_header():
         assert repeated.json() == TOO_MANY_REQUESTS
     finally:
         _stop_service(service)
+
+
+def test_the_unflagged_explicit_uvicorn_form_still_bounds_the_login_throttle():
+    """The plain ``uvicorn app.main:app`` form refuses the third login, not none of them.
+
+    That form cannot be made to leave the socket peer alone from inside the application: uvicorn
+    replaces ``scope["client"]`` with the caller's ``X-Forwarded-For`` value for the loopback peer
+    before any application middleware runs. What the service can do is recognise the replacement —
+    an established connection always carries a peer port and the rewrite drops it — and count
+    every such request on one shared bucket, so five credential checks against a bound of two are
+    three refusals rather than five 401s, and a caller cannot mint a bucket per request. The single
+    warning on the child's stderr is the other half: it names the flag that restores per-client
+    keying.
+    """
+    port = _free_port()
+    command = ("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port))
+    service = _start_service(port, command, AUTH_RATE_LIMIT_MAX="2", RATE_LIMIT_MAX="1000")
+    try:
+        responses = [
+            _post_login(service, f"172.16.0.{last_octet}") for last_octet in (1, 2, 3, 4, 5)
+        ]
+    finally:
+        _stop_service(service)
+    assert [response.status_code for response in responses] == [401, 401, 429, 429, 429], (
+        service.output()
+    )
+    for refusal in responses[2:]:
+        assert refusal.json() == TOO_MANY_REQUESTS
+        assert int(refusal.headers["retry-after"]) >= 1
+    assert "FORWARDED_ALLOW_IPS" in service.output(), service.output()
