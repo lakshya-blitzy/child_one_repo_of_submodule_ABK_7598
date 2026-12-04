@@ -8,8 +8,10 @@ probe instead, so the framework's own 500 path can be observed carrying the head
 
 import importlib
 import os
+import subprocess
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 # Configuration is resolved when app.security mounts the controls, which app.main does at import
@@ -667,6 +669,52 @@ def test_int_env_bounds_a_count_at_the_largest_integer_both_readers_accept(raw, 
     # the documented default instead of configuring a limiter nobody intended.
     with _environment(RATE_LIMIT_MAX=raw):
         assert security._int_env("RATE_LIMIT_MAX", 1000, minimum=0) == expected
+
+
+@pytest.mark.parametrize(
+    "name, default, minimum, maximum",
+    (
+        # One row per setting install_security reads, so no reader keeps a conversion an over-long run
+        # can break: the value and the range are the ones that call site passes.
+        ("RATE_LIMIT_WINDOW_SECONDS", 60, 1, security._MAX_RATE_LIMIT_WINDOW_SECONDS),
+        ("RATE_LIMIT_MAX", 1000, 0, security._MAX_SAFE_INTEGER),
+        ("AUTH_RATE_LIMIT_MAX", 10, 0, security._MAX_SAFE_INTEGER),
+        ("RATE_LIMIT_MAX_TRACKED", 10000, 2, security._MAX_SAFE_INTEGER),
+        ("TRUST_PROXY_HOPS", 0, 0, 10),
+    ),
+)
+def test_int_env_falls_back_for_a_run_past_the_conversion_limit(name, default, minimum, maximum):
+    # CPython refuses to convert a decimal string longer than 4300 digits, and install_security reads
+    # every one of these settings while app.main is being imported, so the ValueError used to stop the
+    # service from starting instead of falling back as the runbook promises. A count that large cannot
+    # be inside the range either service honours, and the Node reader converts it and falls back, so
+    # the documented default is the outcome asserted here — with nothing escaping.
+    with _environment(**{name: "9" * 4301}):
+        assert security._int_env(name, default, minimum=minimum, maximum=maximum) == default
+
+
+def test_int_env_honours_a_run_padded_with_leading_zeros():
+    # Leading zeros carry no magnitude, so a zero-padded run is the number its significant digits
+    # spell: the Node reader converts 4300 zeros followed by "2" to 2 and accepts it. Bounding the
+    # total length instead would make that one shared value mean 2 on the Node service and the
+    # default here, so the padding is counted out and only the significant digits are bounded.
+    with _environment(RATE_LIMIT_MAX="0" * 4300 + "2"):
+        assert security._int_env("RATE_LIMIT_MAX", 1000, minimum=0) == 2
+
+
+def test_an_overlong_setting_does_not_stop_the_service_starting():
+    # The startup contract the crash broke, observed where an operator meets it: install_security
+    # runs at import time, so one over-long value has to fall back rather than take the process down.
+    # A fresh interpreter is what shows the import path rather than this process's already-built app.
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=Path(__file__).resolve().parents[1],
+        env=dict(os.environ, AUTH_RATE_LIMIT_MAX="9" * 4301),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_a_window_above_the_node_ceiling_falls_back_to_the_documented_default():

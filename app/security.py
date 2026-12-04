@@ -81,7 +81,10 @@ def _int_env(
     place of the documented bound, silently and in the opposite direction to the one
     the operator intended. A value above ``maximum`` also falls back to ``default``,
     for a setting whose range the control cannot honour; ``maximum`` defaults to the
-    largest integer both readers accept.
+    largest integer both readers accept, and a run whose significant digits outnumber
+    ``maximum``'s own is refused before conversion rather than handed to ``int()``,
+    which refuses a decimal string past its own conversion limit — and this reader runs
+    at import time, where the documented behaviour is a fallback rather than an exception.
     """
     raw = os.environ.get(name)
     if raw is None:
@@ -89,7 +92,18 @@ def _int_env(
     text = raw.strip()
     if not _ASCII_DIGITS.fullmatch(text):
         return default
-    value = int(text, 10)
+    # Leading zeros carry no magnitude, so they are counted out before the length test: the Node
+    # reader converts the whole run with Number.parseInt, which makes 4300 zeros followed by "2"
+    # the number 2, and refusing that run here on its total length would make one shared value
+    # mean two things on the two services. What is bounded is the significant digits — a run with
+    # more of them than ``maximum`` has cannot be inside the range, so it falls back here instead
+    # of reaching int(). Every maximum this module passes is at most the sixteen digits of
+    # _MAX_SAFE_INTEGER, far inside CPython's own 4300-digit conversion limit, so int() never
+    # sees a run it refuses.
+    digits = text.lstrip("0") or "0"
+    if len(digits) > len(str(maximum)):
+        return default
+    value = int(digits, 10)
     if value < minimum:
         return default
     if value > maximum:
