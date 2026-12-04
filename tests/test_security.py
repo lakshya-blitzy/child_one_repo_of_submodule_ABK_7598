@@ -58,12 +58,14 @@ SECURITY_HEADERS = (
     ("cross-origin-opener-policy", "same-origin"),
     ("cross-origin-resource-policy", "same-origin"),
     ("x-permitted-cross-domain-policies", "none"),
+    ("cache-control", "no-store"),
 )
 CSP = "default-src 'none'; frame-ancestors 'none'"
-# The three documentation routes FastAPI serves itself, the only responses exempt from the
-# Content-Security-Policy: Swagger UI and ReDoc load inline styles and a CDN script, which
-# `default-src 'none'` would break. Every other path carries the policy.
-CSP_EXEMPT_PATHS = ("/docs", "/redoc", "/openapi.json")
+# The four documentation responses FastAPI serves itself, the only responses exempt from the
+# Content-Security-Policy: Swagger UI and ReDoc load inline styles and a CDN script, and the OAuth2
+# redirect page is one inline script, which `default-src 'none'` would break. Every other path
+# carries the policy.
+CSP_EXEMPT_PATHS = ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect")
 ALLOWED_ORIGIN = "http://allowed.example"
 DENIED_ORIGIN = "http://denied.example"
 HSTS = "max-age=31536000; includeSubDomains"
@@ -197,9 +199,9 @@ def test_documentation_routes_are_exempt_from_the_content_security_policy():
         response = client.get(path)
         assert response.status_code == 200, path
         _assert_security_headers(response, expect_csp=False)
-    # The exemption is confined to those three paths: a representative set of the others, a 404
-    # included, still carries the exact policy, so exempting a fourth path, or every path at once,
-    # cannot pass this case.
+    # The exemption is confined to the documentation responses: a representative set of the other
+    # paths, a 404 included, still carries the exact policy, so an exemption that widened to every
+    # path cannot pass this case.
     for path, status in (("/health", 200), ("/products", 200), (f"/orders/{uuid4()}", 404)):
         response = client.get(path)
         assert response.status_code == status, path
@@ -265,7 +267,7 @@ def test_cors_options_are_exported_with_the_configured_policy():
     assert cors_options() == {
         "allow_origins": [ALLOWED_ORIGIN],
         "allow_methods": ["GET", "POST"],
-        "allow_headers": ["Content-Type"],
+        "allow_headers": ["content-type"],
         "allow_credentials": False,
         "max_age": 600,
     }
@@ -357,11 +359,10 @@ def test_preflight_from_denied_origin_is_refused():
 
 
 def test_allowed_preflight_names_each_request_header_once():
-    # The value the service configures is "Content-Type", and Starlette unions the configured
-    # spelling with its own Title-Case safelist before anything is lowercased, so the configured
-    # entry collapses into the safelisted one and the header is advertised once. A lowercase
-    # "content-type" would survive the union beside the safelisted entry and be advertised twice
-    # instead, so the casing is deliberate: do not "correct" the setting to lowercase.
+    # The service configures content-type. Starlette unions that spelling with its own Title-Case
+    # safelisted set for its request-header admission check, and the response advertises the
+    # configured list alone, so the header is named exactly once — in the spelling the service
+    # declares, not in Starlette's.
     response = client.options(
         "/health",
         headers={
@@ -371,10 +372,7 @@ def test_allowed_preflight_names_each_request_header_once():
         },
     )
     assert response.status_code == 200
-    assert (
-        response.headers.get("access-control-allow-headers")
-        == "Accept, Accept-Language, Content-Language, Content-Type"
-    )
+    assert response.headers.get("access-control-allow-headers") == "content-type"
 
 
 # --- rate limiting ---------------------------------------------------------
@@ -449,6 +447,56 @@ def test_a_short_forwarded_header_is_keyed_on_the_socket_peer():
             for last_octet in (1, 2, 3)
         ]
     assert supplied == [200, 200, 200]
+
+
+def test_repeated_forwarded_fields_are_joined_before_the_positional_pick():
+    # A repeated header field is valid HTTP and the ASGI scope keeps each field separate, so a
+    # proxy that appends its own x-forwarded-for field rather than extending the caller's leaves
+    # the caller's field first in the scope. Reading only that first field would hand the counter's
+    # key to whoever sent it, so every field is joined and the positional pick runs over the whole
+    # list a proxy chain produces: the rightmost field keys the bucket, which is why varying the
+    # leading field must not change the key and the second request is the refusal.
+    with _environment(TRUST_PROXY_HOPS="1", RATE_LIMIT_MAX="1", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        supplied = (
+            ("10.7.7.1", "10.7.7.2"),
+            ("10.7.7.9", "10.7.7.2"),
+        )
+        statuses = [
+            client.get(
+                "/health",
+                headers=[("x-forwarded-for", first), ("x-forwarded-for", second)],
+            ).status_code
+            for first, second in supplied
+        ]
+    assert statuses == [200, 429], statuses
+
+
+def test_a_proxy_hop_count_above_the_ceiling_falls_back_to_the_socket_peer():
+    # A declared count larger than the real chain would put the positional pick on an entry the
+    # caller supplied, so the setting is capped at the ten hops the Node service also accepts and a
+    # value above the cap falls back to the documented default of 0. The three distinct forwarding
+    # headers are then one socket peer, so the third request exceeds a global limit of two.
+    with _environment(TRUST_PROXY_HOPS="11", RATE_LIMIT_MAX="2", RATE_LIMIT_WINDOW_SECONDS="3600"):
+        supplied = [
+            client.get("/health", headers={"x-forwarded-for": f"10.9.9.{last_octet}"}).status_code
+            for last_octet in (1, 2, 3)
+        ]
+        assert supplied == [200, 200, 429], supplied
+        # A header padded to the declared hop count is where the ceiling shows: an unbounded
+        # TRUST_PROXY_HOPS of 11 would read the leftmost, caller-written entry as the key and admit
+        # all three, while the fallback to 0 ignores the header altogether.
+        reset_rate_limits()
+        padded = [
+            client.get(
+                "/health",
+                headers={
+                    "x-forwarded-for": f"10.8.8.{last_octet},"
+                    + ",".join(f"10.9.9.{index}" for index in range(1, 11))
+                },
+            ).status_code
+            for last_octet in (1, 2, 3)
+        ]
+        assert padded == [200, 200, 429], padded
 
 
 def test_global_rate_limit_answers_429_with_the_shared_envelope():

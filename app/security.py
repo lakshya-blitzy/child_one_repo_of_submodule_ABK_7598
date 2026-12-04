@@ -25,7 +25,8 @@ from collections import OrderedDict
 from typing import Any
 
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 __all__ = [
@@ -39,7 +40,9 @@ __all__ = [
 
 # --- environment readers ---------------------------------------------------
 
-def _int_env(name: str, default: int, minimum: int = 0) -> int:
+def _int_env(
+    name: str, default: int, minimum: int = 0, maximum: int | None = None
+) -> int:
     """Read an integer setting, falling back to ``default`` when absent or unusable.
 
     An unparsable or blank value and a value below ``minimum`` both behave exactly as
@@ -47,7 +50,8 @@ def _int_env(name: str, default: int, minimum: int = 0) -> int:
     is what stops a setting from becoming a different control: a floor one character
     away from a typo would leave a one-bucket store or a near deny-all limiter in
     place of the documented bound, silently and in the opposite direction to the one
-    the operator intended.
+    the operator intended. A value above ``maximum`` also falls back to ``default``,
+    for a setting whose range the control cannot honour.
     """
     raw = os.environ.get(name)
     if raw is None:
@@ -57,6 +61,8 @@ def _int_env(name: str, default: int, minimum: int = 0) -> int:
     except (TypeError, ValueError):
         return default
     if value < minimum:
+        return default
+    if maximum is not None and value > maximum:
         return default
     return value
 
@@ -84,10 +90,15 @@ def cors_options() -> dict[str, Any]:
 
     The allowlist is matched exactly, so an origin outside it receives no
     ``Access-Control-Allow-Origin`` and an unset variable permits no cross-origin
-    origin at all. ``allow_headers`` is spelled ``"Content-Type"`` because Starlette
-    lowercases the value and unions it with its own case-sensitively safelisted set,
-    so the lowercase spelling made an allowed preflight advertise ``Content-Type``
-    twice under two spellings.
+    origin at all. ``allow_headers`` names the one request header the service requires.
+
+    Starlette unions that list, spelled as given, with its own Title-Case
+    CORS-safelisted set — ``{"Accept", "Accept-Language", "Content-Language",
+    "Content-Type"}`` — and lowercases the union only afterwards, for its
+    request-header check. That union is the framework's admission test, not what the
+    caller is told: :class:`_DeclaredAllowHeadersCORSMiddleware` answers a preflight
+    with the configured list alone, so the advertised policy is the policy this
+    service declares.
 
     A builder rather than a module constant because the values are read from the
     environment when the app is built, which is the moment Starlette needs the
@@ -96,10 +107,35 @@ def cors_options() -> dict[str, Any]:
     return {
         "allow_origins": _allowed_origins(),
         "allow_methods": ["GET", "POST"],
-        "allow_headers": ["Content-Type"],
+        "allow_headers": ["content-type"],
         "allow_credentials": False,
         "max_age": 600,
     }
+
+
+class _DeclaredAllowHeadersCORSMiddleware(CORSMiddleware):
+    """Advertise the configured allow-headers list instead of Starlette's union.
+
+    Starlette answers a preflight with every name in its CORS-safelisted set unioned
+    with the configured list, which advertises more than this service's policy
+    grants: those names are safelisted, so a browser may send them without a
+    preflight at all and claiming them buys nothing. Only the advertised value is
+    narrowed — the framework's request-header check keeps the union, so a preflight
+    that asks for a safelisted name is still accepted.
+
+    A subclass rather than a hand-written middleware, so preflight parsing, the deny
+    path and ``Vary`` stay the framework's.
+    """
+
+    def __init__(self, app: ASGIApp, **options: Any) -> None:
+        declared = options.get("allow_headers", ())
+        self._declared_allow_headers = ", ".join(declared)
+        super().__init__(app, **options)
+
+    def preflight_response(self, request_headers: Headers) -> Response:
+        response = super().preflight_response(request_headers)
+        response.headers["access-control-allow-headers"] = self._declared_allow_headers
+        return response
 
 
 # The only spellings that declare TLS. Every other value — blank, ``"0"``,
@@ -126,10 +162,10 @@ _CONTENT_SECURITY_POLICY = "default-src 'none'; frame-ancestors 'none'"
 
 _HSTS_VALUE = "max-age=31536000; includeSubDomains"
 
-# FastAPI serves these three itself: Swagger UI and ReDoc load inline styles and a
-# CDN script, so ``default-src 'none'`` would break the pages. They are the only
-# routes exempt from the policy.
-_CSP_EXEMPT_PATHS = frozenset({"/docs", "/redoc", "/openapi.json"})
+# FastAPI serves these itself: Swagger UI and ReDoc load inline styles and a CDN script, and the
+# OAuth2 redirect page is one inline script, so ``default-src 'none'`` would break them. They are
+# the only routes exempt from the policy.
+_CSP_EXEMPT_PATHS = frozenset({"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"})
 
 _STATIC_SECURITY_HEADERS = (
     ("X-Content-Type-Options", "nosniff"),
@@ -138,6 +174,7 @@ _STATIC_SECURITY_HEADERS = (
     ("Cross-Origin-Opener-Policy", "same-origin"),
     ("Cross-Origin-Resource-Policy", "same-origin"),
     ("X-Permitted-Cross-Domain-Policies", "none"),
+    ("Cache-Control", "no-store"),
 )
 
 
@@ -204,8 +241,9 @@ class SecurityHeadersMiddleware:
         except Exception:
             # Body already on the wire: the status line is gone, so re-raising is all
             # that is left. Before it, answer with the framework's own 500 and the
-            # set. The re-raise keeps a cancellation untouched and still lets the
-            # server log the traceback either way.
+            # set. `except Exception` is what leaves a cancellation untouched, because
+            # a cancellation derives from `BaseException`; the re-raise is what lets
+            # the server log the traceback.
             if not started:
                 await PlainTextResponse("Internal Server Error", status_code=500)(
                     scope, receive, send_with_headers
@@ -220,6 +258,13 @@ _AUTH_SCOPE = "auth"
 _LOGIN_PATH = "/login"
 _UNKNOWN_CLIENT = "unknown"
 
+# The most proxy hops this service trusts, the same ceiling the Node service applies. A
+# chain longer than this cannot be verified by an operator, and past it the positional
+# pick lands on an entry the caller supplied: the header is caller-controlled, so a
+# declared count larger than the real chain hands the counter's key to whoever padded
+# the header.
+_MAX_TRUST_PROXY_HOPS = 10
+
 # Requests between sweeps of the bucket map. A client that comes back is counted in a
 # fresh bucket on its next request anyway — ``_hit`` replaces an entry whose window
 # index has moved on — so the buckets the sweep reaps are the ones nobody returns to,
@@ -233,16 +278,22 @@ _requests_since_sweep = 0
 
 
 def _header(scope: Scope, name: bytes) -> str:
-    """Return the value of the one request header called ``name``, or "" when absent.
+    """Return every field of the request header ``name``, comma-joined, or "" when absent.
 
     ``name`` is lowercase bytes, the form a raw ASGI scope carries header names in:
     comparing against it directly avoids building a header mapping for a lookup the
     limiter may not even need.
+
+    Repeated fields are joined rather than the first one being returned: a repeated
+    header field is valid HTTP that both h11 and the ASGI scope keep separate, so a
+    proxy that appends its own ``x-forwarded-for`` field leaves the caller's field
+    first and reading only that one lets a caller choose the counter's key by varying
+    it per request. Joining them presents the list a proxy chain produces, which is
+    the value Express's normalised header carries for the same request.
     """
-    for key, value in scope["headers"]:
-        if key.lower() == name:
-            return value.decode("latin-1")
-    return ""
+    return ",".join(
+        value.decode("latin-1") for key, value in scope["headers"] if key.lower() == name
+    )
 
 
 def _client_key(scope: Scope, trust_proxy_hops: int) -> str:
@@ -424,9 +475,11 @@ def install_security(app) -> None:
         limit=_int_env("RATE_LIMIT_MAX", 1000, minimum=0),
         auth_limit=_int_env("AUTH_RATE_LIMIT_MAX", 10, minimum=0),
         max_tracked=_int_env("RATE_LIMIT_MAX_TRACKED", 10000, minimum=2),
-        trust_proxy_hops=_int_env("TRUST_PROXY_HOPS", 0, minimum=0),
+        trust_proxy_hops=_int_env(
+            "TRUST_PROXY_HOPS", 0, minimum=0, maximum=_MAX_TRUST_PROXY_HOPS
+        ),
     )
-    app.add_middleware(CORSMiddleware, **cors_options())
+    app.add_middleware(_DeclaredAllowHeadersCORSMiddleware, **cors_options())
     app.add_middleware(SecurityHeadersMiddleware, tls_enabled=_tls_enabled())
 
 
