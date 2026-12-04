@@ -76,7 +76,13 @@ def _port() -> int:
 def main() -> None:
     """Serve the application, over TLS when certificate and key are both set."""
     tls = _tls_settings() or {}
-    uvicorn.run("app.main:app", host=_BIND_HOST, port=_port(), **tls)
+    # uvicorn's proxy-header handling is switched off on purpose. Left at its
+    # default it rewrites the ASGI client address from ``X-Forwarded-For`` for the
+    # loopback peer (``proxy_headers=True`` trusting ``127.0.0.1``), which hands
+    # the limiter in ``app.security`` a caller-supplied value and defeats its
+    # socket-peer default. ``TRUST_PROXY_HOPS`` is the single switch that lets the
+    # limiter read the header, and only when the operator declares the hops.
+    uvicorn.run("app.main:app", host=_BIND_HOST, port=_port(), proxy_headers=False, **tls)
 
 
 if __name__ == "__main__":
