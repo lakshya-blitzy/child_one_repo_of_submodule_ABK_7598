@@ -220,6 +220,10 @@ _AUTH_SCOPE = "auth"
 _LOGIN_PATH = "/login"
 _UNKNOWN_CLIENT = "unknown"
 
+# Requests between sweeps of the bucket map. A client that comes back is counted in a
+# fresh bucket on its next request anyway — ``_hit`` replaces an entry whose window
+# index has moved on — so the buckets the sweep reaps are the ones nobody returns to,
+# and running that scan once per thousand requests keeps it off the other 999.
 _SWEEP_INTERVAL = 1000
 
 # Buckets keyed by (client key, scope) and holding (window seconds, window index,

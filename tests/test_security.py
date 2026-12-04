@@ -1,8 +1,9 @@
 """Security controls of the Customer Orders API, asserted on real responses.
 
 Every case observes the app as ``app.main`` built it: the header set, the CORS policy and the
-limiter arrive through the single ``install_security(app)`` call made there, and nothing here
-constructs, registers or re-mounts a middleware.
+limiter arrive through the single ``install_security(app)`` call made there, and ``_environment``
+rebuilds that app under a changed configuration. One case mounts the same controls on a throwaway
+probe instead, so the framework's own 500 path can be observed carrying the header set.
 """
 
 import importlib
@@ -356,9 +357,11 @@ def test_preflight_from_denied_origin_is_refused():
 
 
 def test_allowed_preflight_names_each_request_header_once():
-    # The value the service configures is content-type; Starlette lowercases it and unions it
-    # with its own case-sensitively safelisted set, so the configured casing decides whether
-    # Content-Type appears once or twice.
+    # The value the service configures is "Content-Type", and Starlette unions the configured
+    # spelling with its own Title-Case safelist before anything is lowercased, so the configured
+    # entry collapses into the safelisted one and the header is advertised once. A lowercase
+    # "content-type" would survive the union beside the safelisted entry and be advertised twice
+    # instead, so the casing is deliberate: do not "correct" the setting to lowercase.
     response = client.options(
         "/health",
         headers={
@@ -665,9 +668,9 @@ def test_validation_refusals_do_not_echo_the_submitted_values():
             assert "ctx" not in entry, (path, entry)
         # The absent members are only half the property: a handler that folded the submitted value
         # into `msg`, or into the response text some other way, would leave them absent and still
-        # reflect the input. Values shorter than four characters are left out because one occurs
-        # inside an error message's own vocabulary, which would assert a coincidence rather than a
-        # reflection.
+        # reflect the input. Values shorter than four characters are left out because a value that
+        # short matches the response text coincidentally rather than by reflection — the empty
+        # product name matches every response outright — so the scan's floor is four characters.
         for value in _submitted_strings(kwargs):
             if len(value) >= 4:
                 assert value not in response.text, (path, value, response.text)
@@ -711,13 +714,13 @@ def test_unknown_product_is_refused_before_the_quantity_check():
 
 
 def test_order_without_a_product_id_is_refused_as_malformed():
-    # AAP §0.9.1 says a missing `product_id` still answers 404, but `product_id` was a required
-    # field before this work too: the pre-change and the delivered service both answer 422 for
-    # `{"quantity": 0}`, so 422 is the frozen behaviour and this case asserts it. The 404 that row
-    # names belongs only to an unknown identifier, asserted by
-    # test_unknown_product_is_refused_before_the_quantity_check and
-    # test_product_id_length_boundary_is_admitted; asserting 404 here would state a falsehood about
-    # both versions.
+    # `product_id` is a required field, so a body without one fails validation with 422 and a `loc`
+    # naming the field. An identifier that is present but unknown answers 404 `product not found`
+    # instead, which is what test_unknown_product_is_refused_before_the_quantity_check pins and
+    # what test_product_id_length_boundary_is_admitted reaches with a 64-character identifier at
+    # the top of the field's bound. The two refusals are distinct — a missing field is malformed
+    # input, an unknown id is a lookup that found nothing — so neither may be conflated with the
+    # other.
     response = client.post("/orders", json={"quantity": 0})
     assert response.status_code == 422
     assert any("product_id" in entry["loc"] for entry in response.json()["detail"])
@@ -785,12 +788,13 @@ def test_product_id_length_boundary_is_admitted():
     assert response.json() == {"detail": "product not found"}
 
 
-# --- the two deliberate refusals of the change ------------------------------
+# --- the two deliberate validation refusals --------------------------------
 
 
 def test_short_registration_password_is_deliberately_refused():
-    # A password this short registered successfully before the 8-character minimum was applied,
-    # so the 422 is the change's own decision rather than an accident of the boundary.
+    # The 8..128 bound on a password is deliberate, so a password this short is refused 422
+    # `string_too_short` and no user is stored: the floor is a contract decision, not an accident
+    # of the boundary.
     response = client.post("/users", json={"email": "short@example.com", "password": "1234567"})
     assert response.status_code == 422
     assert response.json()["detail"][0]["type"] == "string_too_short"
@@ -798,8 +802,9 @@ def test_short_registration_password_is_deliberately_refused():
 
 
 def test_malformed_login_body_is_deliberately_refused_before_the_credential_check():
-    # The same request answered 401 before the body was validated; validation now runs first, so
-    # junk input is refused as malformed instead of as a credential failure.
+    # `POST /login` validates the body before the credential comparison, so a malformed body is
+    # refused 422 at the offending field rather than reaching the credential check — do not reorder
+    # these steps.
     response = client.post("/login", json={"email": "not-an-email", "password": "correct-horse"})
     assert response.status_code == 422
     entries = response.json()["detail"]
@@ -813,8 +818,9 @@ def test_malformed_login_body_is_deliberately_refused_before_the_credential_chec
 
 
 def test_login_password_outside_the_length_bound_is_deliberately_refused():
-    # A password outside the 8..128 bound answered 401 before the body was validated; it is now
-    # refused as malformed, so the refusal replaced the credential failure rather than joining it.
+    # A password outside the 8..128 bound is refused 422 at `body.password` by the same validation
+    # that runs before the credential comparison, while a well-formed login whose password is
+    # simply wrong still reaches that comparison and answers 401 `invalid credentials`.
     refusals = (
         ("1234567", "string_too_short"),
         ("p" * 129, "string_too_long"),
